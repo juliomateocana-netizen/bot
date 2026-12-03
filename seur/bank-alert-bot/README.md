@@ -1,34 +1,24 @@
 # bank-alert-bot
 
-Arranque: run.bat (pide la configuracion la primera vez y la guarda en .env)
+Arranque: run.bat. La configuracion de correo se hace con /setup dentro del bot.
 
-## REGLA DE ORO: una sola instancia
+## /setup
 
-Telegram solo admite un proceso haciendo getUpdates por token. Si corres el
-bot en local y en Render a la vez, los mensajes se reparten entre los dos y
-hay que repetirlos para que los pille el que tiene el flujo.
-Para probar en local, para el servicio de Render.
+Paso 1: correo remitente. Paso 2: clave de Brevo (xkeysib-...) o contrasena
+de aplicacion de Gmail. Se guarda en datos/ajustes.json y manda sobre el .env.
+/diag muestra el estado. /cancelar sale.
+
+## REGLA: una sola instancia
+
+Telegram solo admite un getUpdates por token. Local y Render a la vez = mensajes
+repartidos y repetidos. Para probar en local, suspende Render.
 
 ## Grupos
 
-BotFather -> /mybots -> tu bot -> Bot Settings -> Group Privacy -> Turn off.
-Sin eso el bot no recibe texto normal en grupos y el flujo se corta.
-Haz /start en privado antes, para que quede guardado el propietario.
-
-## Diagnostico
-
-/diag muestra que variables hay cargadas. /cancelar sale de un envio.
+BotFather -> /mybots -> bot -> Bot Settings -> Group Privacy -> Turn off.
 
 ## Render
 
-Los servicios gratuitos bloquean los puertos SMTP 25, 465 y 587.
-O usas BREVO_API_KEY (gratis, 300/dia, remitente verificado en Brevo)
-o pasas a plan Starter de 7 $/mes.
-
-1. Repo a GitHub sin .env.
-2. New -> Web Service. Runtime Python 3. Root Directory: bank-alert-bot.
-   Build: pip install -r requirements.txt. Start: python bot.py.
-3. Environment: PYTHON_VERSION=3.12.6, BOT_TOKEN, BREVO_API_KEY,
-   SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, FROM_EMAIL,
-   DELAY_SECONDS, CIUDAD_HABITUAL.
-4. Health Check Path: /health.
+Free bloquea SMTP 25/465/587: usa BREVO_API_KEY + FROM_EMAIL verificado, o plan
+Starter de 7 $/mes. En Render, ajustes.json se pierde al reiniciar (disco
+efimero), asi que alli conviene tener las variables de entorno puestas.

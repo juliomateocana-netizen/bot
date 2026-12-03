@@ -36,8 +36,6 @@ def kb_acciones():
          InlineKeyboardButton("Base de leads", callback_data="leads")]])
 
 # ------------------------------------------------------------------ flujo persistente
-# Se guarda en disco por chat, asi sobrevive a reinicios y a que Telegram
-# entregue el update a otro proceso.
 def _flujos() -> dict:
     try:
         return json.loads(config.FLUJO_FILE.read_text(encoding="utf-8"))
@@ -104,16 +102,13 @@ async def _init(app):
     config.save_bot_username(me.username)
     print(f"Bot @{me.username} listo")
     print("Transporte:", config.transporte())
-    if not config.BREVO_KEY:
-        faltan = config.faltan_smtp()
-        if faltan:
-            print("AVISO faltan variables SMTP:", ", ".join(faltan), "-> arranca con run.bat")
+    print("Configurado:", "si" if config.configurado() else "NO -> usa /setup")
 
 async def _errores(update: object, ctx: ContextTypes.DEFAULT_TYPE):
     ex = ctx.error
     if isinstance(ex, Conflict):
-        print("CONFLICTO: hay otra instancia del bot con el mismo token. "
-              "Para la de Render o la local, no las dos a la vez.")
+        print("CONFLICTO: otra instancia del bot con el mismo token. "
+              "Para la de Render o la local.")
         return
     print("ERROR:", type(ex).__name__, ex)
 
@@ -144,22 +139,34 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     borrar_flujo(update.effective_chat.id)
     db = leads.load()
+    estado = "OK" if config.configurado() else "sin configurar (/setup)"
     await update.message.reply_text(
         "<b>CAIXABANK · SERVICIO DE ALERTAS</b>\n"
         f"<code>{BAR}</code>\n"
         f"Leads en base  <b>{len(db)}</b>\n"
         f"Con email  <b>{len(leads.con_email())}</b>\n"
-        f"Transporte  <b>{config.transporte()}</b>\n"
+        f"Transporte  <b>{config.transporte()}</b> · <b>{estado}</b>\n"
         f"<code>{BAR}</code>\n"
         "<b>Sube el Excel de la cartera</b> (.xlsx o .csv) y lo ordeno en un txt.\n\n"
+        "<code>/setup</code>  configurar el correo\n"
         "<code>/info 600112233</code>  ficha del lead\n"
         "<code>/leads</code>  base en txt\n"
         "<code>/vaciar</code>  borrar base\n"
         "<code>/parar</code>  cortar envío\n"
         "<code>/cancelar</code>  salir del envío\n"
-        "<code>/diag</code>  estado de la configuración",
+        "<code>/diag</code>  estado",
         parse_mode="HTML")
     await _preview(update.message)
+
+async def cmd_setup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    poner_flujo(chat_id, update.effective_user.id, "setup_email")
+    await update.message.reply_text(
+        "<b>CONFIGURACIÓN DE CORREO</b>\n"
+        f"<code>{BAR}</code>\n"
+        "Paso 1 de 2 · escribe el <b>correo remitente</b>\n"
+        "(el que enviará los avisos, ya verificado en Brevo si usas API):",
+        parse_mode="HTML", reply_markup=ForceReply())
 
 async def cmd_diag(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"<code>{esc(config.diagnostico())}</code>",
@@ -167,7 +174,7 @@ async def cmd_diag(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_cancelar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     borrar_flujo(update.effective_chat.id)
-    await update.message.reply_text("Envío cancelado.")
+    await update.message.reply_text("Cancelado.")
 
 async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
@@ -274,6 +281,42 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     paso = f.get("step")
 
+    # -------------------------------------------------- setup
+    if paso == "setup_email":
+        if "@" not in txt or "." not in txt.split("@")[-1]:
+            return await update.message.reply_text("Correo no válido, escríbelo de nuevo:",
+                                                   reply_markup=ForceReply())
+        f["email"] = txt
+        f["step"] = "setup_clave"
+        actualizar_flujo(chat_id, f)
+        return await update.message.reply_text(
+            "Paso 2 de 2 · pega la <b>clave de Brevo</b> (empieza por <code>xkeysib-</code>) "
+            "o, si usas SMTP, la <b>contraseña de aplicación</b> de Gmail:",
+            parse_mode="HTML", reply_markup=ForceReply())
+
+    if paso == "setup_clave":
+        clave = txt.replace(" ", "")
+        if len(clave) < 8:
+            return await update.message.reply_text("Clave demasiado corta, pégala otra vez:",
+                                                   reply_markup=ForceReply())
+        email = f["email"]
+        if clave.startswith("xkeysib-"):
+            config.guardar_ajustes({"from_email": email, "smtp_user": email,
+                                    "brevo_key": clave})
+            via = "API Brevo"
+        else:
+            config.guardar_ajustes({"from_email": email, "smtp_user": email,
+                                    "smtp_pass": clave, "brevo_key": ""})
+            via = "SMTP"
+        borrar_flujo(chat_id)
+        return await update.message.reply_text(
+            f"<b>Guardado</b>\n"
+            f"Remitente  <code>{esc(email)}</code>\n"
+            f"Transporte  <b>{via}</b>\n\n"
+            "Prueba con «Enviar a un correo».",
+            parse_mode="HTML")
+
+    # -------------------------------------------------- envio individual
     if paso == "email":
         if "@" not in txt or "." not in txt.split("@")[-1]:
             return await update.message.reply_text("Correo no válido, escríbelo de nuevo:",
@@ -357,6 +400,7 @@ def main():
 
     app = Application.builder().token(config.BOT_TOKEN).post_init(_init).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("setup", cmd_setup))
     app.add_handler(CommandHandler("info", cmd_info))
     app.add_handler(CommandHandler("leads", cmd_leads))
     app.add_handler(CommandHandler("vaciar", cmd_vaciar))

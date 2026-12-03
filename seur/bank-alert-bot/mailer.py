@@ -13,8 +13,8 @@ def _comprobar_smtp() -> None:
     faltan = config.faltan_smtp()
     if faltan:
         raise RuntimeError(
-            "Faltan variables SMTP: " + ", ".join(faltan) +
-            ". Arranca con run.bat para rellenarlas o pon BREVO_API_KEY. Usa /diag.")
+            "Faltan datos de correo: " + ", ".join(faltan) +
+            ". Manda /setup al bot para configurarlo en 20 segundos.")
 
 def _smtp_enviar(msg: EmailMessage) -> None:
     _comprobar_smtp()
@@ -46,7 +46,7 @@ def _smtp_enviar(msg: EmailMessage) -> None:
 def _api_enviar(b: dict, to_email: str, asunto: str, html: str,
                 pdf: bytes, nombre_pdf: str) -> None:
     if not _remitente():
-        raise RuntimeError("Falta FROM_EMAIL para enviar por API")
+        raise RuntimeError("Falta el correo remitente. Manda /setup.")
     payload = {
         "sender": {"name": b["name"], "email": _remitente()},
         "to": [{"email": to_email}],

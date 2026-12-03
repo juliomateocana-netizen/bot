@@ -30,10 +30,10 @@ def main() -> int:
     faltan = [k for k in ("BOT_TOKEN", "SMTP_USER", "SMTP_PASS") if not d.get(k)]
     if not faltan:
         return 0
-
     print("")
     print("== CONFIGURACION INICIAL ==")
     print("Faltan datos. Los pido una vez y quedan guardados en .env")
+    print("(si prefieres, dejalo vacio y usa /setup dentro del bot)")
     print("")
     if "BOT_TOKEN" in faltan:
         d["BOT_TOKEN"] = input("Token del bot (de @BotFather): ").strip()
@@ -41,13 +41,11 @@ def main() -> int:
         d["SMTP_USER"] = input("Correo SMTP (Gmail): ").strip()
     if "SMTP_PASS" in faltan:
         d["SMTP_PASS"] = getpass.getpass("Contrasena de aplicacion (no se muestra): ").strip()
-
     if not d.get("FROM_EMAIL"):
         d["FROM_EMAIL"] = d["SMTP_USER"]
-
     ENV.write_text("".join(f"{k}={v}\n" for k, v in d.items()), encoding="utf-8")
     print("")
-    print(".env guardado. Arrancando...")
+    print(".env guardado.")
     return 0
 
 if __name__ == "__main__":
