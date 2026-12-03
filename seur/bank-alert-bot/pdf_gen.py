@@ -41,7 +41,7 @@ def _fonts() -> dict:
 
 def _logo_path() -> Path | None:
     p = logo.png_url(LOGO_URL)
-    if p and p.exists() and p.stat().st_size > 1000:
+    if p and p.exists() and p.stat().st_size > 800:
         return p
     return None
 

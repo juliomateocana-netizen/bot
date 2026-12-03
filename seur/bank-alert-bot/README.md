@@ -1,24 +1,24 @@
 # bank-alert-bot
 
-Arranque: run.bat. La configuracion de correo se hace con /setup dentro del bot.
+Arranque: run.bat. Configuracion de correo con /setup.
 
-## /setup
+## Logo
 
-Paso 1: correo remitente. Paso 2: clave de Brevo (xkeysib-...) o contrasena
-de aplicacion de Gmail. Se guarda en datos/ajustes.json y manda sobre el .env.
-/diag muestra el estado. /cancelar sale.
+El logo se descarga una vez a assets/logo_caixa.png y se incrusta en el correo
+como imagen en linea (cid), asi que se ve aunque el cliente bloquee imagenes
+externas. Si la descarga falla o no devuelve PNG, se dibuja uno al vuelo.
 
-## REGLA: una sola instancia
+## Avatar del remitente
 
-Telegram solo admite un getUpdates por token. Local y Render a la vez = mensajes
-repartidos y repetidos. Para probar en local, suspende Render.
+El circulo junto a "CaixaBank" NO es el logo del correo: es el avatar de la
+cuenta remitente. Con @gmail.com solo se cambia poniendo foto de perfil a esa
+cuenta de Google. Con dominio propio haria falta BIMI y DMARC.
 
-## Grupos
+## Regla: una sola instancia
 
-BotFather -> /mybots -> bot -> Bot Settings -> Group Privacy -> Turn off.
+Local y Render a la vez = mensajes repetidos. Para probar en local, suspende
+Render.
 
 ## Render
 
-Free bloquea SMTP 25/465/587: usa BREVO_API_KEY + FROM_EMAIL verificado, o plan
-Starter de 7 $/mes. En Render, ajustes.json se pierde al reiniciar (disco
-efimero), asi que alli conviene tener las variables de entorno puestas.
+Free bloquea SMTP: usa BREVO_API_KEY + FROM_EMAIL verificado, o plan Starter.

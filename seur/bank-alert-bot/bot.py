@@ -35,7 +35,6 @@ def kb_acciones():
         [InlineKeyboardButton("Ver HTML", callback_data="html"),
          InlineKeyboardButton("Base de leads", callback_data="leads")]])
 
-# ------------------------------------------------------------------ flujo persistente
 def _flujos() -> dict:
     try:
         return json.loads(config.FLUJO_FILE.read_text(encoding="utf-8"))
@@ -68,7 +67,6 @@ def borrar_flujo(chat_id: int) -> None:
     d.pop(str(chat_id), None)
     _guardar_flujos(d)
 
-# ------------------------------------------------------------------ salud
 async def _health(request):
     return web.Response(text="ok")
 
@@ -107,8 +105,7 @@ async def _init(app):
 async def _errores(update: object, ctx: ContextTypes.DEFAULT_TYPE):
     ex = ctx.error
     if isinstance(ex, Conflict):
-        print("CONFLICTO: otra instancia del bot con el mismo token. "
-              "Para la de Render o la local.")
+        print("CONFLICTO: otra instancia del bot con el mismo token.")
         return
     print("ERROR:", type(ex).__name__, ex)
 
@@ -165,7 +162,7 @@ async def cmd_setup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "<b>CONFIGURACIÓN DE CORREO</b>\n"
         f"<code>{BAR}</code>\n"
         "Paso 1 de 2 · escribe el <b>correo remitente</b>\n"
-        "(el que enviará los avisos, ya verificado en Brevo si usas API):",
+        "(verificado en Brevo si usas API):",
         parse_mode="HTML", reply_markup=ForceReply())
 
 async def cmd_diag(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -281,7 +278,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     paso = f.get("step")
 
-    # -------------------------------------------------- setup
     if paso == "setup_email":
         if "@" not in txt or "." not in txt.split("@")[-1]:
             return await update.message.reply_text("Correo no válido, escríbelo de nuevo:",
@@ -291,7 +287,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         actualizar_flujo(chat_id, f)
         return await update.message.reply_text(
             "Paso 2 de 2 · pega la <b>clave de Brevo</b> (empieza por <code>xkeysib-</code>) "
-            "o, si usas SMTP, la <b>contraseña de aplicación</b> de Gmail:",
+            "o la <b>contraseña de aplicación</b> de Gmail:",
             parse_mode="HTML", reply_markup=ForceReply())
 
     if paso == "setup_clave":
@@ -312,11 +308,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text(
             f"<b>Guardado</b>\n"
             f"Remitente  <code>{esc(email)}</code>\n"
-            f"Transporte  <b>{via}</b>\n\n"
-            "Prueba con «Enviar a un correo».",
+            f"Transporte  <b>{via}</b>",
             parse_mode="HTML")
 
-    # -------------------------------------------------- envio individual
     if paso == "email":
         if "@" not in txt or "." not in txt.split("@")[-1]:
             return await update.message.reply_text("Correo no válido, escríbelo de nuevo:",
