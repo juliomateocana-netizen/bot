@@ -1,14 +1,13 @@
-import asyncio, html, os, threading
+import asyncio, html, json, os, threading
 from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
+from telegram.error import Conflict
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           MessageHandler, ContextTypes, filters)
 import config, datagen, templates, pdf_gen, mailer, leads
 from config import BANK_KEY, PREVIEW_DIR
 
 BAR = "─" * 26
-PASOS = {"email": "correo destino", "nombre": "nombre del destinatario",
-         "ciudad": "ciudad de la conexión anterior"}
 
 def esc(v) -> str:
     return html.escape(str(v if v not in (None, "") else "—"))
@@ -36,17 +35,40 @@ def kb_acciones():
         [InlineKeyboardButton("Ver HTML", callback_data="html"),
          InlineKeyboardButton("Base de leads", callback_data="leads")]])
 
-def es_grupo(update: Update) -> bool:
-    chat = update.effective_chat
-    return bool(chat and chat.type in ("group", "supergroup"))
+# ------------------------------------------------------------------ flujo persistente
+# Se guarda en disco por chat, asi sobrevive a reinicios y a que Telegram
+# entregue el update a otro proceso.
+def _flujos() -> dict:
+    try:
+        return json.loads(config.FLUJO_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
-# ------------------------------------------------------------------ flujo por chat
-def flow(ctx: ContextTypes.DEFAULT_TYPE) -> dict | None:
-    return ctx.chat_data.get("flow")
+def _guardar_flujos(d: dict) -> None:
+    try:
+        config.FLUJO_FILE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
 
-def flow_de(ctx: ContextTypes.DEFAULT_TYPE, uid: int) -> dict | None:
-    f = ctx.chat_data.get("flow")
+def poner_flujo(chat_id: int, uid: int, step: str) -> dict:
+    d = _flujos()
+    d[str(chat_id)] = {"uid": uid, "step": step}
+    _guardar_flujos(d)
+    return d[str(chat_id)]
+
+def flujo_de(chat_id: int, uid: int) -> dict | None:
+    f = _flujos().get(str(chat_id))
     return f if f and f.get("uid") == uid else None
+
+def actualizar_flujo(chat_id: int, datos: dict) -> None:
+    d = _flujos()
+    d[str(chat_id)] = datos
+    _guardar_flujos(d)
+
+def borrar_flujo(chat_id: int) -> None:
+    d = _flujos()
+    d.pop(str(chat_id), None)
+    _guardar_flujos(d)
 
 # ------------------------------------------------------------------ salud
 async def _health(request):
@@ -85,7 +107,15 @@ async def _init(app):
     if not config.BREVO_KEY:
         faltan = config.faltan_smtp()
         if faltan:
-            print("AVISO faltan variables SMTP:", ", ".join(faltan), "-> usa /diag")
+            print("AVISO faltan variables SMTP:", ", ".join(faltan), "-> arranca con run.bat")
+
+async def _errores(update: object, ctx: ContextTypes.DEFAULT_TYPE):
+    ex = ctx.error
+    if isinstance(ex, Conflict):
+        print("CONFLICTO: hay otra instancia del bot con el mismo token. "
+              "Para la de Render o la local, no las dos a la vez.")
+        return
+    print("ERROR:", type(ex).__name__, ex)
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
@@ -112,7 +142,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 print("owner notify:", e)
         return
 
-    ctx.chat_data.pop("flow", None)
+    borrar_flujo(update.effective_chat.id)
     db = leads.load()
     await update.message.reply_text(
         "<b>CAIXABANK · SERVICIO DE ALERTAS</b>\n"
@@ -126,6 +156,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "<code>/leads</code>  base en txt\n"
         "<code>/vaciar</code>  borrar base\n"
         "<code>/parar</code>  cortar envío\n"
+        "<code>/cancelar</code>  salir del envío\n"
         "<code>/diag</code>  estado de la configuración",
         parse_mode="HTML")
     await _preview(update.message)
@@ -135,9 +166,8 @@ async def cmd_diag(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                     parse_mode="HTML")
 
 async def cmd_cancelar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if ctx.chat_data.pop("flow", None):
-        return await update.message.reply_text("Envío cancelado.")
-    await update.message.reply_text("No hay envío en curso.")
+    borrar_flujo(update.effective_chat.id)
+    await update.message.reply_text("Envío cancelado.")
 
 async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
@@ -202,7 +232,7 @@ async def actions(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await q.message.reply_document(f, filename="alerta_caixabank.html",
                                                   caption="Plantilla HTML del correo.")
     if q.data == "one":
-        ctx.chat_data["flow"] = {"uid": q.from_user.id, "step": "email"}
+        poner_flujo(q.message.chat_id, q.from_user.id, "email")
         return await q.message.reply_text(
             "<b>ENVÍO INDIVIDUAL</b>\n"
             f"<code>{BAR}</code>\n"
@@ -226,15 +256,16 @@ async def actions(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardButton("Lanzar", callback_data="go"),
                 InlineKeyboardButton("Cancelar", callback_data="no")]]))
     if q.data == "no":
-        ctx.chat_data.pop("flow", None)
+        borrar_flujo(q.message.chat_id)
         return await q.message.reply_text("Cancelado.")
     if q.data == "go":
         await q.message.reply_text("<b>Campaña en curso</b>", parse_mode="HTML")
         asyncio.create_task(run_campaign(q.message, ctx))
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
     uid = update.effective_user.id
-    f = flow_de(ctx, uid)
+    f = flujo_de(chat_id, uid)
     if not f:
         return
     txt = (update.message.text or "").strip()
@@ -249,6 +280,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                                    reply_markup=ForceReply())
         f["email"] = txt
         f["step"] = "nombre"
+        actualizar_flujo(chat_id, f)
         return await update.message.reply_text("Nombre del destinatario:",
                                                reply_markup=ForceReply())
 
@@ -258,6 +290,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                                    reply_markup=ForceReply())
         f["nombre"] = txt
         f["step"] = "ciudad"
+        actualizar_flujo(chat_id, f)
         return await update.message.reply_text("Ciudad de la conexión anterior:",
                                                reply_markup=ForceReply())
 
@@ -266,7 +299,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await update.message.reply_text("Ciudad demasiado corta, escríbela de nuevo:",
                                                    reply_markup=ForceReply())
         f["ciudad"] = txt
-        ctx.chat_data.pop("flow", None)
+        borrar_flujo(chat_id)
 
         email, nombre, ciudad = f["email"], f["nombre"], f["ciudad"]
         resumen = (
@@ -313,10 +346,9 @@ async def parar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def main():
     if not config.BOT_TOKEN:
-        print("FALTA BOT_TOKEN en las variables de entorno")
+        print("FALTA BOT_TOKEN. Arranca con run.bat para configurarlo.")
         raise SystemExit(1)
 
-    # Necesario en Python 3.14: get_event_loop() ya no crea bucle implicito.
     asyncio.set_event_loop(asyncio.new_event_loop())
 
     if os.getenv("PORT"):
@@ -334,6 +366,7 @@ def main():
     app.add_handler(CallbackQueryHandler(actions, pattern=r"^(one|mass|go|html|leads|no)$"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_doc))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_error_handler(_errores)
     print("Bot escuchando...")
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 

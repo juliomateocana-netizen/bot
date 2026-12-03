@@ -14,10 +14,9 @@ def _comprobar_smtp() -> None:
     if faltan:
         raise RuntimeError(
             "Faltan variables SMTP: " + ", ".join(faltan) +
-            ". Rellenalas en .env o pon BREVO_API_KEY. Usa /diag para ver el estado.")
+            ". Arranca con run.bat para rellenarlas o pon BREVO_API_KEY. Usa /diag.")
 
 def _smtp_enviar(msg: EmailMessage) -> None:
-    """Intenta 465 (SSL) y, si falla, 587 (STARTTLS)."""
     _comprobar_smtp()
     ctx = ssl.create_default_context()
     errores = []
@@ -59,11 +58,9 @@ def _api_enviar(b: dict, to_email: str, asunto: str, html: str,
         BREVO_URL,
         data=json.dumps(payload).encode("utf-8"),
         method="POST",
-        headers={
-            "api-key": config.BREVO_KEY,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
+        headers={"api-key": config.BREVO_KEY,
+                 "Content-Type": "application/json",
+                 "Accept": "application/json"},
     )
     try:
         with urllib.request.urlopen(req, timeout=45) as r:

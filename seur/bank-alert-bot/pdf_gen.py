@@ -110,7 +110,6 @@ def build_pdf(bank_key: str, d: dict) -> str:
                             topMargin=31 * mm, bottomMargin=22 * mm,
                             title=f"Nuevo inicio de sesión {b['name']}")
 
-    # ---------------------------------------------------------------- pagina 1
     story = [
         Paragraph("AVISO DE SEGURIDAD", kicker),
         Paragraph("Nuevo inicio de sesión detectado", h1),
@@ -162,7 +161,6 @@ def build_pdf(bank_key: str, d: dict) -> str:
     story += [aviso, Spacer(1, 14),
               Paragraph("Continúa con la política de seguridad del Área de Clientes.", small)]
 
-    # ---------------------------------------------------------------- pagina 2
     story += [PageBreak(),
               Paragraph("POLÍTICA DE SEGURIDAD", kicker),
               Paragraph("Reglas de uso del Área de Clientes", h2),
@@ -197,7 +195,6 @@ def build_pdf(bank_key: str, d: dict) -> str:
         "en los términos pactados. CaixaBank dispone de un equipo especializado de prevención del fraude "
         "y de un sistema de alertas automáticas como el que ha originado este documento.", small)]
 
-    # ---------------------------------------------------------------- pagina 3
     story += [PageBreak(),
               Paragraph("ACTUACIÓN ANTE UN ACCESO NO RECONOCIDO", kicker),
               Paragraph("Procedimiento recomendado", h2),

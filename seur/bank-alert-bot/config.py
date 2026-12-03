@@ -3,7 +3,6 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 # El .env se busca JUNTO a este archivo, no en el directorio de trabajo.
-# Asi da igual desde donde se lance el bot.
 _AQUI = Path(__file__).resolve().parent
 for _ruta in (_AQUI / ".env", _AQUI.parent / ".env"):
     if _ruta.exists():
@@ -11,7 +10,6 @@ for _ruta in (_AQUI / ".env", _AQUI.parent / ".env"):
 load_dotenv(override=False)
 
 def _env(nombre: str, defecto: str = "") -> str:
-    """Valor limpio, o el defecto si la variable falta o esta vacia."""
     v = (os.getenv(nombre) or "").strip()
     return v or defecto
 
@@ -34,12 +32,12 @@ LEADS_JSON = DATA_DIR / "leads.json"
 LEADS_TXT  = DATA_DIR / "leads.txt"
 BOT_FILE   = DATA_DIR / "bot.txt"
 OWNER_FILE = DATA_DIR / "owner.txt"
+FLUJO_FILE = DATA_DIR / "flujo.json"
 
 BANK_KEY = "caixabank"
 
 LOGO_URL = "https://commons.wikimedia.org/wiki/Special:FilePath/Logo_CaixaBank.svg?width=400"
 
-# Ubicacion fija del aviso: el acceso siempre se registra aqui.
 UBICACION   = "Fuengirola, Málaga"
 DISPOSITIVO = "iPhone XS · Safari 18"
 
@@ -87,7 +85,6 @@ def link_agenda(tok: str) -> str:
     return "https://t.me"
 
 def faltan_smtp() -> list[str]:
-    """Solo lo imprescindible. FROM_EMAIL cae a SMTP_USER."""
     return [k for k, v in (
         ("SMTP_HOST", SMTP_HOST), ("SMTP_USER", SMTP_USER),
         ("SMTP_PASS", SMTP_PASS)) if not v]
@@ -99,9 +96,7 @@ def diagnostico() -> str:
     def estado(v: str, oculto: bool = False) -> str:
         if not v:
             return "VACIO"
-        if oculto:
-            return "ok (" + v[:4] + "..." + str(len(v)) + ")"
-        return "ok"
+        return "ok (" + v[:4] + "..." + str(len(v)) + ")" if oculto else "ok"
     return (
         f"cwd: {os.getcwd()}\n"
         f".env: {'si' if (_AQUI / '.env').exists() else 'NO'}\n"

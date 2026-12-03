@@ -35,7 +35,6 @@ def build(bank_key: str, lead: dict | None = None, ciudad: str | None = None) ->
 
     return {
         "ip": f"{random.randint(31,199)}.{random.randint(2,254)}.{random.randint(2,254)}.{random.randint(2,254)}",
-        # La ubicacion del acceso es siempre la misma; la ciudad variable va a la conexion anterior.
         "ciudad": UBICACION,
         "dispositivo": DISPOSITIVO,
         "fecha": ahora.strftime("%d/%m/%Y · %H:%M"),
