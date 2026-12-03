@@ -11,6 +11,8 @@ services:
         value: 3.12.6
       - key: BOT_TOKEN
         sync: false
+      - key: BREVO_API_KEY
+        sync: false
       - key: SMTP_HOST
         value: smtp.gmail.com
       - key: SMTP_PORT

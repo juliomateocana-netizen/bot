@@ -1,17 +1,23 @@
-import os
+import os, re
 from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
 
-BOT_TOKEN   = os.getenv("BOT_TOKEN", "")
-SMTP_HOST   = os.getenv("SMTP_HOST", "smtp.gmail.com")
-SMTP_PORT   = int(os.getenv("SMTP_PORT", "465"))
-SMTP_USER   = os.getenv("SMTP_USER", "")
-SMTP_PASS   = os.getenv("SMTP_PASS", "")
-FROM_EMAIL  = os.getenv("FROM_EMAIL", SMTP_USER)
-DELAY       = float(os.getenv("DELAY_SECONDS", "6"))
-CIUDAD_HABITUAL = os.getenv("CIUDAD_HABITUAL", "Madrid, España")
+def _env(nombre: str, defecto: str = "") -> str:
+    """Devuelve el valor limpio, o el defecto si la variable falta o está vacía."""
+    v = (os.getenv(nombre) or "").strip()
+    return v or defecto
+
+BOT_TOKEN   = _env("BOT_TOKEN")
+SMTP_HOST   = _env("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT   = int(_env("SMTP_PORT", "465") or 465)
+SMTP_USER   = _env("SMTP_USER")
+SMTP_PASS   = re.sub(r"\s", "", os.getenv("SMTP_PASS", ""))
+FROM_EMAIL  = _env("FROM_EMAIL", SMTP_USER)
+BREVO_KEY   = _env("BREVO_API_KEY")
+DELAY       = float(_env("DELAY_SECONDS", "6"))
+CIUDAD_HABITUAL = _env("CIUDAD_HABITUAL", "Madrid, España")
 
 PDF_DIR     = Path("pdf");     PDF_DIR.mkdir(exist_ok=True)
 PREVIEW_DIR = Path("preview"); PREVIEW_DIR.mkdir(exist_ok=True)
@@ -73,3 +79,8 @@ def link_agenda(tok: str) -> str:
     if u and tok:
         return f"https://t.me/{u}?start=agenda_{tok}"
     return "https://t.me"
+
+def faltan_smtp() -> list[str]:
+    return [k for k, v in (
+        ("SMTP_HOST", SMTP_HOST), ("SMTP_USER", SMTP_USER),
+        ("SMTP_PASS", SMTP_PASS), ("FROM_EMAIL", FROM_EMAIL)) if not v]

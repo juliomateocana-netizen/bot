@@ -68,6 +68,11 @@ async def _init(app):
     me = await app.bot.get_me()
     config.save_bot_username(me.username)
     print(f"Bot @{me.username} listo")
+    print("Transporte de correo:", "API Brevo" if config.BREVO_KEY else "SMTP directo")
+    if not config.BREVO_KEY:
+        faltan = config.faltan_smtp()
+        if faltan:
+            print("AVISO faltan variables SMTP:", ", ".join(faltan))
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
@@ -106,6 +111,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"<code>{BAR}</code>\n"
         f"Leads en base  <b>{len(db)}</b>\n"
         f"Con email  <b>{len(leads.con_email())}</b>\n"
+        f"Transporte  <b>{'API' if config.BREVO_KEY else 'SMTP'}</b>\n"
         f"<code>{BAR}</code>\n"
         "<b>Sube el Excel de la cartera</b> (.xlsx o .csv) y lo ordeno en un txt.\n\n"
         "<code>/info 600112233</code>  ficha del lead\n"
@@ -304,6 +310,13 @@ async def parar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("No hay campaña activa.")
 
 def main():
+    if not config.BOT_TOKEN:
+        print("FALTA BOT_TOKEN en las variables de entorno")
+        raise SystemExit(1)
+
+    # Necesario en Python 3.14: get_event_loop() ya no crea bucle implicito.
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
     if os.getenv("PORT"):
         threading.Thread(target=_serve_health, daemon=True).start()
         print(f"Salud en :{os.getenv('PORT')}")
