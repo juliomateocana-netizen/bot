@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: bank-alert-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.6
+      - key: BOT_TOKEN
+        sync: false
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "465"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: FROM_EMAIL
+        sync: false
+      - key: DELAY_SECONDS
+        value: "6"
+      - key: CIUDAD_HABITUAL
+        value: Madrid, España
+# Plan de pago: descomenta para persistir la base de leads entre reinicios.
+#    disk:
+#      name: datos
+#      mountPath: /opt/render/project/src/datos
+#      sizeGB: 1

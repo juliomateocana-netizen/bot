@@ -1,0 +1,324 @@
+import asyncio, html, os, threading
+from aiohttp import web
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
+from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
+                          MessageHandler, ContextTypes, filters)
+import config, datagen, templates, pdf_gen, mailer, leads
+from config import BANK_KEY, PREVIEW_DIR
+
+BAR = "─" * 26
+
+def esc(v) -> str:
+    return html.escape(str(v if v not in (None, "") else "—"))
+
+def ficha(r: dict) -> str:
+    return (
+        "<b>FICHA DEL LEAD</b>\n"
+        f"<code>{BAR}</code>\n"
+        f"<b>Nombre</b>  {esc(r.get('nombre'))} {esc(r.get('apellidos'))}\n"
+        f"<b>Lead</b>  <code>{esc(r.get('nlead'))}</code>   <b>Alta</b>  {esc(r.get('fecha_alta'))}\n"
+        f"<b>DNI</b>  <code>{esc(r.get('dni'))}</code>   <b>Nac.</b>  {esc(r.get('nacimiento'))}\n"
+        f"<b>Teléfono</b>  <code>{esc(r.get('telefono'))}</code>\n"
+        f"<b>Email</b>  <code>{esc(r.get('email'))}</code>\n"
+        f"<b>Dirección</b>  {esc(r.get('direccion'))}\n"
+        f"<b>CP / Ciudad</b>  {esc(r.get('cp'))} {esc(r.get('ciudad'))}\n"
+        f"<b>Provincia</b>  {esc(r.get('provincia'))}\n"
+        f"<b>Producto</b>  {esc(r.get('producto'))}"
+    )
+
+def kb_acciones():
+    n = len(leads.con_email())
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Enviar a un correo", callback_data="one"),
+         InlineKeyboardButton(f"Campaña · {n}", callback_data="mass")],
+        [InlineKeyboardButton("Ver HTML", callback_data="html"),
+         InlineKeyboardButton("Base de leads", callback_data="leads")]])
+
+# ------------------------------------------------------------------ salud
+async def _health(request):
+    return web.Response(text="ok")
+
+def _serve_health():
+    port = int(os.getenv("PORT", "8080"))
+    app = web.Application()
+    app.router.add_get("/", _health)
+    app.router.add_get("/health", _health)
+    web.run_app(app, host="0.0.0.0", port=port, print=None)
+
+async def _preview(msg):
+    d = datagen.build(BANK_KEY)
+    pdf = pdf_gen.build_pdf(BANK_KEY, d)
+    _, html_ = templates.build(BANK_KEY, d, "muestra@ejemplo.com")
+    (PREVIEW_DIR / "alerta_caixabank.html").write_text(html_, encoding="utf-8")
+    caption = (
+        "<b>CAIXABANK · AVISO DE ACCESO</b>\n"
+        f"<code>{BAR}</code>\n"
+        f"Origen: {d['ciudad']} · {d['dispositivo']}\n"
+        f"Anterior: {d['previa']}, {d['ciudad_habitual']}\n"
+        f"Saludo: {d['saludo']}, {d['pila']}\n"
+        f"<code>{BAR}</code>\n"
+        "Elige una acción:"
+    )
+    with open(pdf, "rb") as f:
+        await msg.reply_document(f, filename="muestra_caixabank.pdf",
+                                 caption=caption, parse_mode="HTML",
+                                 reply_markup=kb_acciones())
+
+async def _init(app):
+    me = await app.bot.get_me()
+    config.save_bot_username(me.username)
+    print(f"Bot @{me.username} listo")
+
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if chat and not config.owner_id():
+        config.save_owner(chat.id)
+
+    if ctx.args and ctx.args[0].startswith("agenda_"):
+        tok = ctx.args[0].split("_", 1)[1]
+        lead = leads.por_token(tok)
+        await update.message.reply_text(
+            "Llamada agendada. Un agente te contactará en los próximos minutos al teléfono "
+            "que tenemos registrado.")
+        owner = config.owner_id()
+        if lead and owner:
+            try:
+                await ctx.bot.send_message(
+                    owner,
+                    "<b>LLAMADA AGENDADA</b>\n"
+                    f"<code>{BAR}</code>\n"
+                    f"Le ha dado a «Agendar llamada»\n"
+                    f"<code>{BAR}</code>\n" + ficha(lead),
+                    parse_mode="HTML")
+            except Exception as e:
+                print("owner notify:", e)
+        elif owner:
+            try:
+                await ctx.bot.send_message(owner, "<b>LLAMADA AGENDADA</b>\nLead no identificado.")
+            except Exception:
+                pass
+        return
+
+    ctx.user_data.clear()
+    db = leads.load()
+    await update.message.reply_text(
+        "<b>CAIXABANK · SERVICIO DE ALERTAS</b>\n"
+        f"<code>{BAR}</code>\n"
+        f"Leads en base  <b>{len(db)}</b>\n"
+        f"Con email  <b>{len(leads.con_email())}</b>\n"
+        f"<code>{BAR}</code>\n"
+        "<b>Sube el Excel de la cartera</b> (.xlsx o .csv) y lo ordeno en un txt.\n\n"
+        "<code>/info 600112233</code>  ficha del lead\n"
+        "<code>/leads</code>  base en txt\n"
+        "<code>/vaciar</code>  borrar base\n"
+        "<code>/parar</code>  cortar envío",
+        parse_mode="HTML")
+    await _preview(update.message)
+
+async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    if not doc:
+        return
+    nombre = doc.file_name or ""
+    if not nombre.lower().endswith((".xlsx", ".xlsm", ".csv")):
+        return await update.message.reply_text("Formato no válido. Sube <b>.xlsx</b> o <b>.csv</b>.",
+                                               parse_mode="HTML")
+    m = await update.message.reply_text("Procesando archivo…")
+    tmp = config.DATA_DIR / f"import_{nombre}"
+    f = await doc.get_file()
+    await f.download_to_drive(tmp)
+    try:
+        r = leads.import_file(tmp)
+    except Exception as e:
+        return await m.edit_text(f"<b>Error</b>\n<code>{esc(e)}</code>", parse_mode="HTML")
+    txt = leads.export_txt()
+    await m.edit_text(
+        "<b>IMPORTACIÓN COMPLETADA</b>\n"
+        f"<code>{BAR}</code>\n"
+        f"Nuevos  <b>{r['nuevos']}</b>\n"
+        f"Actualizados  <b>{r['actualizados']}</b>\n"
+        f"Descartados  <b>{r['descartados']}</b>\n"
+        f"Total en base  <b>{r['total']}</b>",
+        parse_mode="HTML")
+    with open(txt, "rb") as fh:
+        await update.message.reply_document(fh, filename="leads.txt",
+            caption="Base ordenada. Usa <code>/info teléfono</code> para una ficha.",
+            parse_mode="HTML")
+
+async def cmd_leads(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    db = leads.load()
+    if not db:
+        return await update.message.reply_text("No hay leads. Sube un Excel.")
+    txt = leads.export_txt()
+    with open(txt, "rb") as fh:
+        await update.message.reply_document(fh, filename="leads.txt",
+            caption=f"<b>Base</b> · {len(db)} registros · {len(leads.con_email())} con email",
+            parse_mode="HTML")
+
+async def cmd_info(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not ctx.args:
+        return await update.message.reply_text(
+            "Uso: <code>/info 600112233</code> (también DNI, nº lead o email)", parse_mode="HTML")
+    res = leads.buscar(" ".join(ctx.args))
+    if not res:
+        return await update.message.reply_text("Sin resultados.")
+    for r in res[:5]:
+        await update.message.reply_text(ficha(r), parse_mode="HTML")
+
+async def cmd_vaciar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"<b>Base borrada</b> · {leads.vaciar()} registros",
+                                    parse_mode="HTML")
+
+async def actions(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if q.data == "leads":
+        return await cmd_leads(update, ctx)
+    if q.data == "html":
+        with open(PREVIEW_DIR / "alerta_caixabank.html", "rb") as f:
+            return await q.message.reply_document(f, filename="alerta_caixabank.html",
+                                                  caption="Plantilla HTML del correo.")
+    if q.data == "one":
+        ctx.user_data["flow"] = {"step": "email"}
+        return await q.message.reply_text(
+            "<b>ENVÍO INDIVIDUAL</b>\n"
+            f"<code>{BAR}</code>\n"
+            f"Acceso siempre desde {config.UBICACION}\n"
+            "Paso 1 de 3 · escribe el correo destino:\n"
+            "<i>envía «cancelar» para salir</i>",
+            parse_mode="HTML", reply_markup=ForceReply())
+    if q.data == "mass":
+        n = len(leads.con_email())
+        if not n:
+            return await q.message.reply_text("No hay leads con email.")
+        return await q.message.reply_text(
+            "<b>CONFIRMAR CAMPAÑA</b>\n"
+            f"<code>{BAR}</code>\n"
+            f"Destinatarios  <b>{n}</b>\n"
+            f"Entidad  <b>CaixaBank</b>\n"
+            f"Pausa  <b>{int(config.DELAY)} s</b> entre envíos\n"
+            f"<code>{BAR}</code>\n"
+            "¿Lanzo?",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("Lanzar", callback_data="go"),
+                InlineKeyboardButton("Cancelar", callback_data="no")]]))
+    if q.data == "no":
+        ctx.user_data.pop("flow", None)
+        return await q.message.reply_text("Cancelado.")
+    if q.data == "go":
+        await q.message.reply_text("<b>Campaña en curso</b>", parse_mode="HTML")
+        asyncio.create_task(run_campaign(q.message, ctx))
+
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    flow = ctx.user_data.get("flow")
+    if not flow:
+        return
+    txt = update.message.text.strip()
+
+    if txt.lower() in ("cancelar", "salir"):
+        ctx.user_data.pop("flow", None)
+        return await update.message.reply_text("Envío cancelado.")
+
+    paso = flow.get("step")
+
+    if paso == "email":
+        if "@" not in txt or "." not in txt.split("@")[-1]:
+            return await update.message.reply_text("Correo no válido. Escríbelo de nuevo:",
+                                                   reply_markup=ForceReply())
+        flow["email"] = txt
+        flow["step"] = "nombre"
+        return await update.message.reply_text(
+            f"<code>{esc(txt)}</code>\n"
+            "Paso 2 de 3 · nombre del destinatario:",
+            parse_mode="HTML", reply_markup=ForceReply())
+
+    if paso == "nombre":
+        if len(txt) < 2:
+            return await update.message.reply_text("Nombre demasiado corto. Escríbelo de nuevo:",
+                                                   reply_markup=ForceReply())
+        flow["nombre"] = txt
+        flow["step"] = "ciudad"
+        return await update.message.reply_text(
+            f"<code>{esc(txt)}</code>\n"
+            "Paso 3 de 3 · ciudad de la conexión anterior:",
+            parse_mode="HTML", reply_markup=ForceReply())
+
+    if paso == "ciudad":
+        if len(txt) < 2:
+            return await update.message.reply_text("Ciudad demasiado corta. Escríbela de nuevo:",
+                                                   reply_markup=ForceReply())
+        flow["ciudad"] = txt
+        ctx.user_data.pop("flow", None)
+
+        email = flow["email"]
+        nombre = flow["nombre"]
+        ciudad = flow["ciudad"]
+
+        m = await update.message.reply_text(
+            "<b>ENVIANDO</b>\n"
+            f"<code>{BAR}</code>\n"
+            f"Para  <code>{esc(email)}</code>\n"
+            f"Nombre  {esc(nombre)}\n"
+            f"Acceso  {esc(config.UBICACION)}\n"
+            f"Anterior  {esc(ciudad)}",
+            parse_mode="HTML")
+        try:
+            await asyncio.to_thread(mailer.send_one,
+                                    {"email": email, "nombre": nombre}, BANK_KEY, ciudad)
+            await m.edit_text(
+                "<b>ENVIADO</b>\n"
+                f"<code>{BAR}</code>\n"
+                f"Para  <code>{esc(email)}</code>\n"
+                f"Nombre  {esc(nombre)}\n"
+                f"Acceso  {esc(config.UBICACION)}\n"
+                f"Anterior  {esc(ciudad)}",
+                parse_mode="HTML")
+        except Exception as e:
+            await m.edit_text(f"<b>Error</b>\n<code>{esc(e)}</code>", parse_mode="HTML")
+
+async def run_campaign(message, ctx):
+    lista = leads.con_email()
+    stop = threading.Event()
+    ctx.user_data["stop"] = stop
+    m = await message.reply_text(f"<b>0</b>/{len(lista)}", parse_mode="HTML")
+    loop = asyncio.get_running_loop()
+
+    def cb(i, total, ok, fail):
+        if i % 5 == 0 or i == total:
+            pct = int(i * 100 / total)
+            asyncio.run_coroutine_threadsafe(
+                m.edit_text(f"<b>{pct}%</b>  {i}/{total}\n"
+                            f"<code>ok {ok} · fallos {fail}</code>", parse_mode="HTML"), loop)
+
+    ok, fail = await asyncio.to_thread(mailer.campaign, lista, BANK_KEY, cb, stop)
+    await m.edit_text("<b>CAMPAÑA FINALIZADA</b>\n"
+                      f"<code>{BAR}</code>\n"
+                      f"Enviados  <b>{ok}</b>\n"
+                      f"Fallos  <b>{fail}</b>", parse_mode="HTML")
+
+async def parar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    s = ctx.user_data.get("stop")
+    if s:
+        s.set(); await update.message.reply_text("Deteniendo…")
+    else:
+        await update.message.reply_text("No hay campaña activa.")
+
+def main():
+    if os.getenv("PORT"):
+        threading.Thread(target=_serve_health, daemon=True).start()
+        print(f"Salud en :{os.getenv('PORT')}")
+
+    app = Application.builder().token(config.BOT_TOKEN).post_init(_init).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("info", cmd_info))
+    app.add_handler(CommandHandler("leads", cmd_leads))
+    app.add_handler(CommandHandler("vaciar", cmd_vaciar))
+    app.add_handler(CommandHandler("parar", parar))
+    app.add_handler(CallbackQueryHandler(actions, pattern=r"^(one|mass|go|html|leads|no)$"))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_doc))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    print("Bot escuchando...")
+    app.run_polling(drop_pending_updates=True)
+
+if __name__ == "__main__":
+    main()
