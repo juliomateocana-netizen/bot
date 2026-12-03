@@ -2,10 +2,16 @@ import os, re
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+# El .env se busca JUNTO a este archivo, no en el directorio de trabajo.
+# Asi da igual desde donde se lance el bot.
+_AQUI = Path(__file__).resolve().parent
+for _ruta in (_AQUI / ".env", _AQUI.parent / ".env"):
+    if _ruta.exists():
+        load_dotenv(_ruta, override=False)
+load_dotenv(override=False)
 
 def _env(nombre: str, defecto: str = "") -> str:
-    """Devuelve el valor limpio, o el defecto si la variable falta o está vacía."""
+    """Valor limpio, o el defecto si la variable falta o esta vacia."""
     v = (os.getenv(nombre) or "").strip()
     return v or defecto
 
@@ -81,6 +87,29 @@ def link_agenda(tok: str) -> str:
     return "https://t.me"
 
 def faltan_smtp() -> list[str]:
+    """Solo lo imprescindible. FROM_EMAIL cae a SMTP_USER."""
     return [k for k, v in (
         ("SMTP_HOST", SMTP_HOST), ("SMTP_USER", SMTP_USER),
-        ("SMTP_PASS", SMTP_PASS), ("FROM_EMAIL", FROM_EMAIL)) if not v]
+        ("SMTP_PASS", SMTP_PASS)) if not v]
+
+def transporte() -> str:
+    return "API" if BREVO_KEY else "SMTP"
+
+def diagnostico() -> str:
+    def estado(v: str, oculto: bool = False) -> str:
+        if not v:
+            return "VACIO"
+        if oculto:
+            return "ok (" + v[:4] + "..." + str(len(v)) + ")"
+        return "ok"
+    return (
+        f"cwd: {os.getcwd()}\n"
+        f".env: {'si' if (_AQUI / '.env').exists() else 'NO'}\n"
+        f"BOT_TOKEN: {estado(BOT_TOKEN, True)}\n"
+        f"SMTP_HOST: {SMTP_HOST or 'VACIO'}\n"
+        f"SMTP_USER: {estado(SMTP_USER)}\n"
+        f"SMTP_PASS: {estado(SMTP_PASS, True)}\n"
+        f"FROM_EMAIL: {estado(FROM_EMAIL)}\n"
+        f"BREVO_API_KEY: {estado(BREVO_KEY, True)}\n"
+        f"transporte: {transporte()}"
+    )

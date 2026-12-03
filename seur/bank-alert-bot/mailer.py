@@ -6,10 +6,15 @@ import config, datagen, templates, pdf_gen
 
 BREVO_URL = "https://api.brevo.com/v3/smtp/email"
 
+def _remitente() -> str:
+    return config.FROM_EMAIL or config.SMTP_USER
+
 def _comprobar_smtp() -> None:
     faltan = config.faltan_smtp()
     if faltan:
-        raise RuntimeError("Faltan variables SMTP: " + ", ".join(faltan))
+        raise RuntimeError(
+            "Faltan variables SMTP: " + ", ".join(faltan) +
+            ". Rellenalas en .env o pon BREVO_API_KEY. Usa /diag para ver el estado.")
 
 def _smtp_enviar(msg: EmailMessage) -> None:
     """Intenta 465 (SSL) y, si falla, 587 (STARTTLS)."""
@@ -41,10 +46,10 @@ def _smtp_enviar(msg: EmailMessage) -> None:
 
 def _api_enviar(b: dict, to_email: str, asunto: str, html: str,
                 pdf: bytes, nombre_pdf: str) -> None:
-    if not config.FROM_EMAIL:
+    if not _remitente():
         raise RuntimeError("Falta FROM_EMAIL para enviar por API")
     payload = {
-        "sender": {"name": b["name"], "email": config.FROM_EMAIL},
+        "sender": {"name": b["name"], "email": _remitente()},
         "to": [{"email": to_email}],
         "subject": asunto,
         "htmlContent": html,
@@ -63,7 +68,7 @@ def _api_enviar(b: dict, to_email: str, asunto: str, html: str,
     try:
         with urllib.request.urlopen(req, timeout=45) as r:
             if r.status >= 300:
-                raise RuntimeError(f"Brevo HTTP {r.status}: {r.read()[:200]!r}")
+                raise RuntimeError(f"Brevo HTTP {r.status}")
     except urllib.error.HTTPError as ex:
         detalle = ex.read().decode("utf-8", "replace")[:300]
         raise RuntimeError(f"Brevo HTTP {ex.code}: {detalle}") from ex
@@ -83,7 +88,7 @@ def send_one(lead: dict, bank_key: str = config.BANK_KEY, ciudad: str | None = N
 
     msg = EmailMessage()
     msg["Subject"] = asunto
-    msg["From"] = formataddr((b["name"], config.FROM_EMAIL or config.SMTP_USER))
+    msg["From"] = formataddr((b["name"], _remitente()))
     msg["To"] = to_email
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain="caixabank.es")

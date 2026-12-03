@@ -7,6 +7,8 @@ import config, datagen, templates, pdf_gen, mailer, leads
 from config import BANK_KEY, PREVIEW_DIR
 
 BAR = "─" * 26
+PASOS = {"email": "correo destino", "nombre": "nombre del destinatario",
+         "ciudad": "ciudad de la conexión anterior"}
 
 def esc(v) -> str:
     return html.escape(str(v if v not in (None, "") else "—"))
@@ -34,6 +36,18 @@ def kb_acciones():
         [InlineKeyboardButton("Ver HTML", callback_data="html"),
          InlineKeyboardButton("Base de leads", callback_data="leads")]])
 
+def es_grupo(update: Update) -> bool:
+    chat = update.effective_chat
+    return bool(chat and chat.type in ("group", "supergroup"))
+
+# ------------------------------------------------------------------ flujo por chat
+def flow(ctx: ContextTypes.DEFAULT_TYPE) -> dict | None:
+    return ctx.chat_data.get("flow")
+
+def flow_de(ctx: ContextTypes.DEFAULT_TYPE, uid: int) -> dict | None:
+    f = ctx.chat_data.get("flow")
+    return f if f and f.get("uid") == uid else None
+
 # ------------------------------------------------------------------ salud
 async def _health(request):
     return web.Response(text="ok")
@@ -55,7 +69,6 @@ async def _preview(msg):
         f"<code>{BAR}</code>\n"
         f"Origen: {d['ciudad']} · {d['dispositivo']}\n"
         f"Anterior: {d['previa']}, {d['ciudad_habitual']}\n"
-        f"Saludo: {d['saludo']}, {d['pila']}\n"
         f"<code>{BAR}</code>\n"
         "Elige una acción:"
     )
@@ -68,15 +81,15 @@ async def _init(app):
     me = await app.bot.get_me()
     config.save_bot_username(me.username)
     print(f"Bot @{me.username} listo")
-    print("Transporte de correo:", "API Brevo" if config.BREVO_KEY else "SMTP directo")
+    print("Transporte:", config.transporte())
     if not config.BREVO_KEY:
         faltan = config.faltan_smtp()
         if faltan:
-            print("AVISO faltan variables SMTP:", ", ".join(faltan))
+            print("AVISO faltan variables SMTP:", ", ".join(faltan), "-> usa /diag")
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
-    if chat and not config.owner_id():
+    if chat and chat.type == "private" and not config.owner_id():
         config.save_owner(chat.id)
 
     if ctx.args and ctx.args[0].startswith("agenda_"):
@@ -97,29 +110,34 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML")
             except Exception as e:
                 print("owner notify:", e)
-        elif owner:
-            try:
-                await ctx.bot.send_message(owner, "<b>LLAMADA AGENDADA</b>\nLead no identificado.")
-            except Exception:
-                pass
         return
 
-    ctx.user_data.clear()
+    ctx.chat_data.pop("flow", None)
     db = leads.load()
     await update.message.reply_text(
         "<b>CAIXABANK · SERVICIO DE ALERTAS</b>\n"
         f"<code>{BAR}</code>\n"
         f"Leads en base  <b>{len(db)}</b>\n"
         f"Con email  <b>{len(leads.con_email())}</b>\n"
-        f"Transporte  <b>{'API' if config.BREVO_KEY else 'SMTP'}</b>\n"
+        f"Transporte  <b>{config.transporte()}</b>\n"
         f"<code>{BAR}</code>\n"
         "<b>Sube el Excel de la cartera</b> (.xlsx o .csv) y lo ordeno en un txt.\n\n"
         "<code>/info 600112233</code>  ficha del lead\n"
         "<code>/leads</code>  base en txt\n"
         "<code>/vaciar</code>  borrar base\n"
-        "<code>/parar</code>  cortar envío",
+        "<code>/parar</code>  cortar envío\n"
+        "<code>/diag</code>  estado de la configuración",
         parse_mode="HTML")
     await _preview(update.message)
+
+async def cmd_diag(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"<code>{esc(config.diagnostico())}</code>",
+                                    parse_mode="HTML")
+
+async def cmd_cancelar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if ctx.chat_data.pop("flow", None):
+        return await update.message.reply_text("Envío cancelado.")
+    await update.message.reply_text("No hay envío en curso.")
 
 async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
@@ -184,13 +202,12 @@ async def actions(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await q.message.reply_document(f, filename="alerta_caixabank.html",
                                                   caption="Plantilla HTML del correo.")
     if q.data == "one":
-        ctx.user_data["flow"] = {"step": "email"}
+        ctx.chat_data["flow"] = {"uid": q.from_user.id, "step": "email"}
         return await q.message.reply_text(
             "<b>ENVÍO INDIVIDUAL</b>\n"
             f"<code>{BAR}</code>\n"
-            f"Acceso siempre desde {config.UBICACION}\n"
-            "Paso 1 de 3 · escribe el correo destino:\n"
-            "<i>envía «cancelar» para salir</i>",
+            f"Acceso desde {config.UBICACION}\n"
+            "Escribe el <b>correo destino</b>:",
             parse_mode="HTML", reply_markup=ForceReply())
     if q.data == "mass":
         n = len(leads.con_email())
@@ -209,83 +226,68 @@ async def actions(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardButton("Lanzar", callback_data="go"),
                 InlineKeyboardButton("Cancelar", callback_data="no")]]))
     if q.data == "no":
-        ctx.user_data.pop("flow", None)
+        ctx.chat_data.pop("flow", None)
         return await q.message.reply_text("Cancelado.")
     if q.data == "go":
         await q.message.reply_text("<b>Campaña en curso</b>", parse_mode="HTML")
         asyncio.create_task(run_campaign(q.message, ctx))
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    flow = ctx.user_data.get("flow")
-    if not flow:
+    uid = update.effective_user.id
+    f = flow_de(ctx, uid)
+    if not f:
         return
-    txt = update.message.text.strip()
+    txt = (update.message.text or "").strip()
+    if not txt:
+        return
 
-    if txt.lower() in ("cancelar", "salir"):
-        ctx.user_data.pop("flow", None)
-        return await update.message.reply_text("Envío cancelado.")
-
-    paso = flow.get("step")
+    paso = f.get("step")
 
     if paso == "email":
         if "@" not in txt or "." not in txt.split("@")[-1]:
-            return await update.message.reply_text("Correo no válido. Escríbelo de nuevo:",
+            return await update.message.reply_text("Correo no válido, escríbelo de nuevo:",
                                                    reply_markup=ForceReply())
-        flow["email"] = txt
-        flow["step"] = "nombre"
-        return await update.message.reply_text(
-            f"<code>{esc(txt)}</code>\n"
-            "Paso 2 de 3 · nombre del destinatario:",
-            parse_mode="HTML", reply_markup=ForceReply())
+        f["email"] = txt
+        f["step"] = "nombre"
+        return await update.message.reply_text("Nombre del destinatario:",
+                                               reply_markup=ForceReply())
 
     if paso == "nombre":
         if len(txt) < 2:
-            return await update.message.reply_text("Nombre demasiado corto. Escríbelo de nuevo:",
+            return await update.message.reply_text("Nombre demasiado corto, escríbelo de nuevo:",
                                                    reply_markup=ForceReply())
-        flow["nombre"] = txt
-        flow["step"] = "ciudad"
-        return await update.message.reply_text(
-            f"<code>{esc(txt)}</code>\n"
-            "Paso 3 de 3 · ciudad de la conexión anterior:",
-            parse_mode="HTML", reply_markup=ForceReply())
+        f["nombre"] = txt
+        f["step"] = "ciudad"
+        return await update.message.reply_text("Ciudad de la conexión anterior:",
+                                               reply_markup=ForceReply())
 
     if paso == "ciudad":
         if len(txt) < 2:
-            return await update.message.reply_text("Ciudad demasiado corta. Escríbela de nuevo:",
+            return await update.message.reply_text("Ciudad demasiado corta, escríbela de nuevo:",
                                                    reply_markup=ForceReply())
-        flow["ciudad"] = txt
-        ctx.user_data.pop("flow", None)
+        f["ciudad"] = txt
+        ctx.chat_data.pop("flow", None)
 
-        email = flow["email"]
-        nombre = flow["nombre"]
-        ciudad = flow["ciudad"]
-
-        m = await update.message.reply_text(
-            "<b>ENVIANDO</b>\n"
-            f"<code>{BAR}</code>\n"
+        email, nombre, ciudad = f["email"], f["nombre"], f["ciudad"]
+        resumen = (
             f"Para  <code>{esc(email)}</code>\n"
             f"Nombre  {esc(nombre)}\n"
             f"Acceso  {esc(config.UBICACION)}\n"
-            f"Anterior  {esc(ciudad)}",
-            parse_mode="HTML")
+            f"Anterior  {esc(ciudad)}"
+        )
+        m = await update.message.reply_text(
+            f"<b>ENVIANDO</b>\n<code>{BAR}</code>\n{resumen}", parse_mode="HTML")
         try:
             await asyncio.to_thread(mailer.send_one,
                                     {"email": email, "nombre": nombre}, BANK_KEY, ciudad)
-            await m.edit_text(
-                "<b>ENVIADO</b>\n"
-                f"<code>{BAR}</code>\n"
-                f"Para  <code>{esc(email)}</code>\n"
-                f"Nombre  {esc(nombre)}\n"
-                f"Acceso  {esc(config.UBICACION)}\n"
-                f"Anterior  {esc(ciudad)}",
-                parse_mode="HTML")
+            await m.edit_text(f"<b>ENVIADO</b>\n<code>{BAR}</code>\n{resumen}", parse_mode="HTML")
         except Exception as e:
             await m.edit_text(f"<b>Error</b>\n<code>{esc(e)}</code>", parse_mode="HTML")
 
 async def run_campaign(message, ctx):
     lista = leads.con_email()
     stop = threading.Event()
-    ctx.user_data["stop"] = stop
+    ctx.chat_data["stop"] = stop
     m = await message.reply_text(f"<b>0</b>/{len(lista)}", parse_mode="HTML")
     loop = asyncio.get_running_loop()
 
@@ -303,7 +305,7 @@ async def run_campaign(message, ctx):
                       f"Fallos  <b>{fail}</b>", parse_mode="HTML")
 
 async def parar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    s = ctx.user_data.get("stop")
+    s = ctx.chat_data.get("stop")
     if s:
         s.set(); await update.message.reply_text("Deteniendo…")
     else:
@@ -327,11 +329,13 @@ def main():
     app.add_handler(CommandHandler("leads", cmd_leads))
     app.add_handler(CommandHandler("vaciar", cmd_vaciar))
     app.add_handler(CommandHandler("parar", parar))
+    app.add_handler(CommandHandler("cancelar", cmd_cancelar))
+    app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CallbackQueryHandler(actions, pattern=r"^(one|mass|go|html|leads|no)$"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_doc))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     print("Bot escuchando...")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()

@@ -1,24 +1,30 @@
 # bank-alert-bot
 
 Local: run.bat -> /start -> subir Excel -> boton Campana
-Local usa SMTP (Gmail, puerto 465).
+Local usa SMTP (Gmail, 465).
 
-La ubicacion del aviso es fija (Fuengirola, Malaga). En el envio individual
-solo se piden correo, nombre y ciudad de la conexion anterior.
+## Grupos
+
+El bot funciona en grupos, pero hay que quitarle el modo privacidad en BotFather:
+/mybots -> tu bot -> Bot Settings -> Group Privacy -> Turn off.
+Sin eso solo recibe comandos y respuestas al bot, y el flujo se corta.
+En grupos, /start no guarda owner; hazlo antes en privado.
+
+## Diagnostico
+
+/diag muestra que variables estan cargadas y desde que .env.
 
 ## IMPORTANTE: Render bloquea SMTP
 
 Los servicios gratuitos de Render bloquean los puertos 25, 465 y 587.
 Con SMTP a secas NUNCA se envia alli. Dos salidas:
 
-A) Usar la API HTTP de Brevo (gratis, 300 correos/dia):
-   1. Cuenta en brevo.com -> SMTP & API -> API Keys -> crear clave.
+A) API HTTP de Brevo (gratis, 300/dia):
+   1. brevo.com -> SMTP & API -> API Keys -> crear clave.
    2. Verificar el remitente en Senders.
-   3. En Render: BREVO_API_KEY = la clave, FROM_EMAIL = el remitente verificado.
-   Con BREVO_API_KEY presente el bot envia por API y se salta el SMTP.
+   3. En Render: BREVO_API_KEY = clave, FROM_EMAIL = remitente verificado.
 
-B) Pasar el servicio a plan Starter (7 $/mes): los puertos SMTP dejan de
-   estar bloqueados y el SMTP directo funciona.
+B) Plan Starter (7 $/mes): los puertos SMTP dejan de estar bloqueados.
 
 ## Render
 
