@@ -44,7 +44,7 @@ _HTML = """<!DOCTYPE html>
              style="background:#f5f8fa;border:1px solid #e2eaef;">
         <tr>
           <td style="padding:14px 16px;">
-            <img src="__LOGO__" alt="CaixaBank" width="132" height="34" style="display:block;width:132px;height:34px;">
+            <img src="__LOGO__" alt="CaixaBank" width="132" style="display:block;width:132px;height:auto;">
           </td>
         </tr>
       </table>
@@ -117,7 +117,7 @@ __FILAS__
 </body>
 </html>"""
 
-def build(bank_key: str, d: dict, to_email: str, logo_src: str | None = None) -> tuple[str, str]:
+def build(bank_key: str, d: dict, to_email: str) -> tuple[str, str]:
     b = bank(bank_key)
     filas = "".join([
         _fila("Fecha y hora", d["fecha"]),
@@ -129,7 +129,7 @@ def build(bank_key: str, d: dict, to_email: str, logo_src: str | None = None) ->
     ])
     asunto = f"Nuevo inicio de sesión en tu Área de Clientes · {d['ref']}"
     html = (_HTML
-        .replace("__LOGO__", logo_src or LOGO_URL)
+        .replace("__LOGO__", LOGO_URL)
         .replace("__FILAS__", filas)
         .replace("__URL__", f"https://{b['domain']}")
         .replace("__AGENDA__", d.get("link_agenda") or f"https://{b['domain']}")

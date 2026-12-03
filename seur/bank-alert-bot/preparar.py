@@ -1,12 +1,19 @@
+"""Completa el .env si falta algo. Se llama desde run.bat."""
 import getpass
 from pathlib import Path
 
 ENV = Path(__file__).resolve().with_name(".env")
 
 BASE = {
-    "BOT_TOKEN": "", "SMTP_HOST": "smtp.gmail.com", "SMTP_PORT": "465",
-    "SMTP_USER": "", "SMTP_PASS": "", "FROM_EMAIL": "", "BREVO_API_KEY": "",
-    "DELAY_SECONDS": "6", "CIUDAD_HABITUAL": "Madrid, España",
+    "BOT_TOKEN": "",
+    "SMTP_HOST": "smtp.gmail.com",
+    "SMTP_PORT": "465",
+    "SMTP_USER": "",
+    "SMTP_PASS": "",
+    "FROM_EMAIL": "",
+    "BREVO_API_KEY": "",
+    "DELAY_SECONDS": "6",
+    "CIUDAD_HABITUAL": "Madrid, España",
 }
 
 def leer() -> dict:
@@ -26,6 +33,7 @@ def main() -> int:
     print("")
     print("== CONFIGURACION INICIAL ==")
     print("Faltan datos. Los pido una vez y quedan guardados en .env")
+    print("(si prefieres, dejalo vacio y usa /setup dentro del bot)")
     print("")
     if "BOT_TOKEN" in faltan:
         d["BOT_TOKEN"] = input("Token del bot (de @BotFather): ").strip()

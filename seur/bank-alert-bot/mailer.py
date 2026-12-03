@@ -2,10 +2,9 @@ import base64, json, smtplib, ssl, urllib.error, urllib.request
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
-import config, datagen, templates, pdf_gen, logo
+import config, datagen, templates, pdf_gen
 
 BREVO_URL = "https://api.brevo.com/v3/smtp/email"
-CID_LOGO = "logo"
 
 def _remitente() -> str:
     return config.FROM_EMAIL or config.SMTP_USER
@@ -15,7 +14,7 @@ def _comprobar_smtp() -> None:
     if faltan:
         raise RuntimeError(
             "Faltan datos de correo: " + ", ".join(faltan) +
-            ". Manda /setup al bot para configurarlo.")
+            ". Manda /setup al bot para configurarlo en 20 segundos.")
 
 def _smtp_enviar(msg: EmailMessage) -> None:
     _comprobar_smtp()
@@ -45,19 +44,15 @@ def _smtp_enviar(msg: EmailMessage) -> None:
     raise RuntimeError("SMTP no disponible: " + " | ".join(errores))
 
 def _api_enviar(b: dict, to_email: str, asunto: str, html: str,
-                pdf: bytes, nombre_pdf: str, logo_png: bytes | None) -> None:
+                pdf: bytes, nombre_pdf: str) -> None:
     if not _remitente():
         raise RuntimeError("Falta el correo remitente. Manda /setup.")
-    adjuntos = [{"content": base64.b64encode(pdf).decode("ascii"), "name": nombre_pdf}]
-    if logo_png:
-        adjuntos.append({"content": base64.b64encode(logo_png).decode("ascii"),
-                         "name": "logo.png", "contentId": CID_LOGO})
     payload = {
         "sender": {"name": b["name"], "email": _remitente()},
         "to": [{"email": to_email}],
         "subject": asunto,
         "htmlContent": html,
-        "attachment": adjuntos,
+        "attachment": [{"content": base64.b64encode(pdf).decode("ascii"), "name": nombre_pdf}],
     }
     req = urllib.request.Request(
         BREVO_URL,
@@ -78,19 +73,14 @@ def _api_enviar(b: dict, to_email: str, asunto: str, html: str,
 def send_one(lead: dict, bank_key: str = config.BANK_KEY, ciudad: str | None = None) -> None:
     to_email = lead["email"]
     d = datagen.build(bank_key, lead, ciudad)
-
-    ruta_logo = logo.png_url(config.LOGO_URL)
-    logo_png = ruta_logo.read_bytes() if ruta_logo else None
-    html_logo = f"cid:{CID_LOGO}" if logo_png else None
-
-    asunto, html = templates.build(bank_key, d, to_email, html_logo)
+    asunto, html = templates.build(bank_key, d, to_email)
     pdf = pdf_gen.build_pdf(bank_key, d)
     datos_pdf = Path(pdf).read_bytes()
     b = config.bank(bank_key)
     nombre_pdf = f"Aviso_{b['name']}_{d['ref']}.pdf"
 
     if config.BREVO_KEY:
-        _api_enviar(b, to_email, asunto, html, datos_pdf, nombre_pdf, logo_png)
+        _api_enviar(b, to_email, asunto, html, datos_pdf, nombre_pdf)
         return
 
     msg = EmailMessage()
@@ -101,9 +91,6 @@ def send_one(lead: dict, bank_key: str = config.BANK_KEY, ciudad: str | None = N
     msg["Message-ID"] = make_msgid(domain="caixabank.es")
     msg.set_content("Active la vista HTML para ver el aviso completo.")
     msg.add_alternative(html, subtype="html")
-    if logo_png:
-        parte_html = msg.get_payload()[-1]
-        parte_html.add_related(logo_png, maintype="image", subtype="png", cid=CID_LOGO)
     msg.add_attachment(datos_pdf, maintype="application", subtype="pdf", filename=nombre_pdf)
     _smtp_enviar(msg)
 

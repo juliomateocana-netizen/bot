@@ -2,6 +2,7 @@ import json, os, re
 from pathlib import Path
 from dotenv import load_dotenv
 
+# El .env se busca JUNTO a este archivo, no en el directorio de trabajo.
 _AQUI = Path(__file__).resolve().parent
 for _ruta in (_AQUI / ".env", _AQUI.parent / ".env"):
     if _ruta.exists():
@@ -48,6 +49,8 @@ BANKS = {
     },
 }
 
+# ---------------------------------------------------------------- ajustes en disco
+# Lo que se configure con /setup manda sobre las variables de entorno.
 def _ajustes() -> dict:
     try:
         return json.loads(AJUSTES_FILE.read_text(encoding="utf-8"))

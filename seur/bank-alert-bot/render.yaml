@@ -27,3 +27,8 @@ services:
         value: "6"
       - key: CIUDAD_HABITUAL
         value: Madrid, España
+# Plan de pago: descomenta para persistir la base de leads entre reinicios.
+#    disk:
+#      name: datos
+#      mountPath: /opt/render/project/src/datos
+#      sizeGB: 1
