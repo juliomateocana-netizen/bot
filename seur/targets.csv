@@ -1,0 +1,4 @@
+# Una direccion por linea. Las lineas con # se ignoran.
+cliente1@ejemplo.com
+cliente2@ejemplo.com
+cliente3@ejemplo.com

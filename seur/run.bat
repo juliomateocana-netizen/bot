@@ -1,27 +1,20 @@
 @echo off
-chcp 65001 >nul
-title Wallapop bot 2.0
+setlocal
 cd /d "%~dp0"
-
-echo.
-echo  ============================================
-echo   WALLAPOP BOT 2.0
-echo  ============================================
-echo.
-
-if not exist config.json (
-  echo  Falta config.json con tu token del bot.
-  echo.
-  pause
-  exit /b 1
+if not exist ".venv\Scripts\python.exe" (
+  python -m venv .venv
+  ".venv\Scripts\python.exe" -m pip install "httpx>=0.27,<0.28"
+  ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 )
-
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$cfg = Get-Content 'config.json' -Raw -Encoding UTF8 | ConvertFrom-Json; $actual = if ($cfg.publicUrl) { $cfg.publicUrl } else { 'http://localhost:3000' }; Write-Host ('  Dominio actual: ' + $actual) -ForegroundColor Cyan; Write-Host '  (Puedes cambiar el dominio en Telegram con /url [enlace])' -ForegroundColor Gray; Write-Host ''; Start-Process $actual;"
-
-echo  Iniciando servidor...
-echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "server.ps1"
-
-echo.
-echo  Servidor detenido.
+".venv\Scripts\python.exe" -c "import telegram, reportlab, openpyxl, dotenv, PIL" >nul 2>&1
+if errorlevel 1 ( ".venv\Scripts\python.exe" -m pip install -r requirements.txt )
+".venv\Scripts\python.exe" -c "import httpx,sys;sys.exit(0 if httpx.__version__<'0.28' else 1)" >nul 2>&1
+if errorlevel 1 (
+  echo Corrigiendo httpx...
+  ".venv\Scripts\python.exe" -m pip install "httpx>=0.27,<0.28"
+)
+".venv\Scripts\python.exe" preparar.py
+if errorlevel 1 ( echo Fallo la configuracion & pause & exit /b 1 )
+echo Arrancando bot...
+".venv\Scripts\python.exe" bot.py
 pause
