@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: masa-universitaria-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_NAME
+        value: Masa Universitaria Bot
+      - key: ESCROW_ADMIN_PHONE
+        value: "34694311723"
+      - key: DEFAULT_COUNTRY_CODE
+        value: "34"
+      - key: AUTO_ANTI_SCAM
+        value: "true"
+      - key: COOLDOWN_SECONDS
+        value: "3"
+      - key: GROUP_NAME
+        value: ""
+      - key: PUPPETEER_EXECUTABLE_PATH
+        value: /usr/bin/chromium
+      # Si añades un Persistent Disk en Render (plan de pago) montado en /data,
+      # descomenta las líneas siguientes para conservar la sesión y data.json entre reinicios:
+      # - key: DATA_DIR
+      #   value: /data
+    # disk:
+    #   name: bot-data
+    #   mountPath: /data
+    #   sizeGB: 1

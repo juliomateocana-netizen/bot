@@ -1,0 +1,397 @@
+const fs = require("fs");
+const path = require("path");
+
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
+const DATA_FILE = path.join(DATA_DIR, "data.json");
+
+function createEmptyStore() {
+  return {
+    groups: {},
+    blacklist: {}
+  };
+}
+
+function loadStore() {
+  try {
+    if (!fs.existsSync(DATA_FILE)) {
+      return createEmptyStore();
+    }
+    const raw = fs.readFileSync(DATA_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.groups !== "object") {
+      return createEmptyStore();
+    }
+    return parsed;
+  } catch (error) {
+    console.error("Error leyendo data.json, iniciando base de datos vacía:", error.message);
+    return createEmptyStore();
+  }
+}
+
+function saveStore(store) {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const tempFile = `${DATA_FILE}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(store, null, 2), "utf8");
+  fs.renameSync(tempFile, DATA_FILE);
+}
+
+function ensureGroup(store, groupId, groupName = "") {
+  if (!store.groups[groupId]) {
+    store.groups[groupId] = {
+      name: groupName,
+      members: {},
+      invites: {},
+      lidToKey: {}
+    };
+  }
+  const group = store.groups[groupId];
+  if (groupName) group.name = groupName;
+  if (!group.members) group.members = {};
+  if (!group.invites) group.invites = {};
+  if (!group.lidToKey) group.lidToKey = {};
+  return group;
+}
+
+function cleanPhone(input) {
+  return String(input || "").replace(/\D/g, "");
+}
+
+function registerAlias(group, key, lid) {
+  if (lid && key && lid !== key) {
+    group.lidToKey[lid] = key;
+  }
+}
+
+function resolveStoredKey(group, candidateKey, lid) {
+  if (candidateKey && group.members[candidateKey]) return candidateKey;
+  if (candidateKey && group.invites[candidateKey]) return candidateKey;
+  if (lid && group.lidToKey[lid]) return group.lidToKey[lid];
+  if (candidateKey && group.lidToKey[candidateKey]) return group.lidToKey[candidateKey];
+  return candidateKey || lid || null;
+}
+
+function normalizeMemberDefaults(member) {
+  if (typeof member.messageCount !== "number") member.messageCount = 0;
+  if (typeof member.rejoinCount !== "number") member.rejoinCount = 0;
+  if (!Array.isArray(member.reports)) member.reports = [];
+  if (typeof member.verified !== "boolean") member.verified = false;
+  if (typeof member.scamWarnings !== "number") member.scamWarnings = 0;
+  if (typeof member.fakeTicketAttempts !== "number") member.fakeTicketAttempts = 0;
+  return member;
+}
+
+/**
+ * Records or updates a member in a group.
+ * If `exactJoin` is true (from a live group_join event), sets/resets joinedAt if they weren't active.
+ * If `exactJoin` is false (from initial sync), only initializes if not already recorded.
+ */
+function upsertMember(store, groupId, groupName, memberInfo, options = {}) {
+  const {
+    key,
+    phone = "",
+    lid = "",
+    name = ""
+  } = memberInfo;
+  const {
+    timestamp = Date.now(),
+    exactJoin = false,
+    joinType = "",
+    invitedBy = ""
+  } = options;
+
+  if (!key) return null;
+
+  const group = ensureGroup(store, groupId, groupName);
+  registerAlias(group, key, lid);
+
+  const existing = group.members[key];
+  if (!existing) {
+    group.members[key] = normalizeMemberDefaults({
+      phone: phone || (/^\d+$/.test(key) ? key : ""),
+      lid: lid || "",
+      name: name || "",
+      joinedAt: timestamp,
+      exact: Boolean(exactJoin),
+      active: true,
+      joinType: joinType || (exactJoin ? "unknown" : "sync"),
+      invitedBy: invitedBy || "",
+      rejoinCount: 0,
+      messageCount: 0,
+      reports: [],
+      verified: false,
+      scamWarnings: 0
+    });
+  } else {
+    normalizeMemberDefaults(existing);
+    if (phone) existing.phone = phone;
+    if (lid) existing.lid = lid;
+    if (name) existing.name = name;
+
+    if (exactJoin) {
+      if (!existing.active) {
+        existing.rejoinCount += 1;
+        existing.joinedAt = timestamp;
+        existing.exact = true;
+      } else if (!existing.exact) {
+        existing.joinedAt = timestamp;
+        existing.exact = true;
+      }
+      if (joinType) existing.joinType = joinType;
+      if (invitedBy) existing.invitedBy = invitedBy;
+      existing.active = true;
+      delete existing.leftAt;
+    } else if (!existing.active) {
+      existing.rejoinCount += 1;
+      existing.joinedAt = timestamp;
+      existing.exact = false;
+      existing.active = true;
+      delete existing.leftAt;
+    }
+  }
+
+  return group.members[key];
+}
+
+function markMemberLeft(store, groupId, key, timestamp = Date.now()) {
+  const group = store.groups[groupId];
+  if (!group) return;
+  const resolved = resolveStoredKey(group, key, key);
+  if (resolved && group.members[resolved]) {
+    group.members[resolved].active = false;
+    group.members[resolved].leftAt = timestamp;
+  }
+}
+
+function recordMessageActivity(store, groupId, groupName, memberInfo, timestamp = Date.now()) {
+  if (!memberInfo || !memberInfo.key) return null;
+  const member = upsertMember(store, groupId, groupName, memberInfo, {
+    timestamp,
+    exactJoin: false
+  });
+  if (!member) return null;
+  member.messageCount = (member.messageCount || 0) + 1;
+  member.lastMessageAt = timestamp;
+  return member;
+}
+
+function addReport(store, groupId, groupName, targetInfo, reporterKey, reason = "", timestamp = Date.now()) {
+  if (!targetInfo || !targetInfo.key || !reporterKey) return { added: false, total: 0 };
+  const member = upsertMember(store, groupId, groupName, targetInfo, {
+    timestamp,
+    exactJoin: false
+  });
+  if (!member) return { added: false, total: 0 };
+
+  const cleanReason = String(reason || "Posible estafa").trim().slice(0, 200);
+  const existing = member.reports.find((r) => r.by === reporterKey);
+  if (existing) {
+    existing.reason = cleanReason;
+    existing.at = timestamp;
+    return { added: false, updated: true, total: member.reports.length };
+  }
+
+  member.reports.push({
+    by: reporterKey,
+    reason: cleanReason,
+    at: timestamp
+  });
+  return { added: true, updated: false, total: member.reports.length };
+}
+
+function clearReports(store, groupId, targetKey, targetLid = "") {
+  const group = store.groups[groupId];
+  if (!group) return 0;
+  const resolved = resolveStoredKey(group, targetKey, targetLid);
+  if (!resolved || !group.members[resolved]) return 0;
+  const member = normalizeMemberDefaults(group.members[resolved]);
+  const count = member.reports.length + (member.fakeTicketAttempts > 0 ? 1 : 0);
+  member.reports = [];
+  member.scamWarnings = 0;
+  member.fakeTicketAttempts = 0;
+  return count;
+}
+
+function recordFakeTicketAttempt(store, groupId, groupName, targetInfo, timestamp = Date.now()) {
+  if (!targetInfo || !targetInfo.key) return 0;
+  const member = upsertMember(store, groupId, groupName, targetInfo, {
+    timestamp,
+    exactJoin: false
+  });
+  if (!member) return 0;
+  member.fakeTicketAttempts = (member.fakeTicketAttempts || 0) + 1;
+  member.lastFakeTicketAt = timestamp;
+  return member.fakeTicketAttempts;
+}
+
+function addToBlacklist(store, userInfo, reason = "Falsificación reiterada de entradas", timestamp = Date.now()) {
+  if (!store.blacklist || typeof store.blacklist !== "object") {
+    store.blacklist = {};
+  }
+  if (!userInfo || !userInfo.key) return null;
+  store.blacklist[userInfo.key] = {
+    key: userInfo.key,
+    phone: userInfo.phone || "",
+    lid: userInfo.lid || "",
+    name: userInfo.name || "",
+    reason,
+    at: timestamp
+  };
+  return store.blacklist[userInfo.key];
+}
+
+function isBlacklisted(store, userInfo) {
+  if (!store.blacklist || typeof store.blacklist !== "object" || !userInfo) return null;
+  for (const entry of Object.values(store.blacklist)) {
+    if (!entry) continue;
+    if (userInfo.key && entry.key === userInfo.key) return entry;
+    if (userInfo.phone && entry.phone && userInfo.phone === entry.phone) return entry;
+    if (userInfo.lid && entry.lid && userInfo.lid === entry.lid) return entry;
+  }
+  return null;
+}
+
+function findPossibleAltOfBlacklisted(store, userInfo) {
+  if (!store.blacklist || typeof store.blacklist !== "object" || !userInfo) return null;
+  const cleanName = String(userInfo.name || "").trim().toLowerCase();
+  if (!cleanName || cleanName.length < 4) return null;
+  for (const entry of Object.values(store.blacklist)) {
+    if (!entry || !entry.name) continue;
+    if (entry.name.trim().toLowerCase() === cleanName) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function setMemberVerified(store, groupId, groupName, targetInfo, verified, adminKey = "", timestamp = Date.now()) {
+  const member = upsertMember(store, groupId, groupName, targetInfo, {
+    timestamp,
+    exactJoin: false
+  });
+  if (!member) return null;
+  member.verified = Boolean(verified);
+  if (member.verified) {
+    member.verifiedBy = adminKey;
+    member.verifiedAt = timestamp;
+  } else {
+    delete member.verifiedBy;
+    delete member.verifiedAt;
+  }
+  return member;
+}
+
+function recordInvite(store, groupId, groupName, inviterInfo, invitedKey, timestamp = Date.now()) {
+  if (!inviterInfo || !inviterInfo.key || !invitedKey) return false;
+  if (inviterInfo.key === invitedKey) return false;
+
+  const group = ensureGroup(store, groupId, groupName);
+  registerAlias(group, inviterInfo.key, inviterInfo.lid);
+
+  const inviterKey = resolveStoredKey(group, inviterInfo.key, inviterInfo.lid) || inviterInfo.key;
+  if (!group.invites[inviterKey]) {
+    group.invites[inviterKey] = {
+      invited: []
+    };
+  }
+
+  const list = group.invites[inviterKey].invited;
+  const alreadyInvited = list.some((entry) => entry.key === invitedKey);
+  if (!alreadyInvited) {
+    list.push({
+      key: invitedKey,
+      at: timestamp
+    });
+    return true;
+  }
+  return false;
+}
+
+function getInviteCount(store, groupId, userKey, userLid = "") {
+  const group = store.groups[groupId];
+  if (!group) return 0;
+
+  const keysToCheck = new Set();
+  if (userKey) keysToCheck.add(userKey);
+  if (userLid) keysToCheck.add(userLid);
+  if (userLid && group.lidToKey[userLid]) keysToCheck.add(group.lidToKey[userLid]);
+  if (userKey && group.lidToKey[userKey]) keysToCheck.add(group.lidToKey[userKey]);
+
+  const uniqueInvited = new Set();
+  for (const key of keysToCheck) {
+    const record = group.invites[key];
+    if (record && Array.isArray(record.invited)) {
+      for (const item of record.invited) {
+        uniqueInvited.add(item.key);
+      }
+    }
+  }
+  return uniqueInvited.size;
+}
+
+function formatDuration(ms) {
+  if (ms < 60 * 1000) {
+    return "menos de 1 minuto";
+  }
+
+  const totalMinutes = Math.floor(ms / (60 * 1000));
+  const totalHours = Math.floor(totalMinutes / 60);
+  const totalDays = Math.floor(totalHours / 24);
+
+  const years = Math.floor(totalDays / 365);
+  const remainingDaysAfterYears = totalDays % 365;
+  const months = Math.floor(remainingDaysAfterYears / 30);
+  const days = remainingDaysAfterYears % 30;
+  const hours = totalHours % 24;
+  const minutes = totalMinutes % 60;
+
+  const parts = [];
+  if (years > 0) parts.push(`${years} ${years === 1 ? "año" : "años"}`);
+  if (months > 0) parts.push(`${months} ${months === 1 ? "mes" : "meses"}`);
+  if (days > 0) parts.push(`${days} ${days === 1 ? "día" : "días"}`);
+  if (hours > 0 && years === 0) parts.push(`${hours} ${hours === 1 ? "hora" : "horas"}`);
+  if (minutes > 0 && years === 0 && months === 0) {
+    parts.push(`${minutes} ${minutes === 1 ? "minuto" : "minutos"}`);
+  }
+
+  if (parts.length === 0) {
+    return "menos de 1 minuto";
+  }
+  if (parts.length === 1) {
+    return parts[0];
+  }
+  return `${parts.slice(0, -1).join(", ")} y ${parts[parts.length - 1]}`;
+}
+
+function formatDate(timestamp) {
+  const date = new Date(timestamp);
+  const day = String(date.getDate()).padStart(2, "0");
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const year = date.getFullYear();
+  return `${day}/${month}/${year}`;
+}
+
+module.exports = {
+  DATA_FILE,
+  loadStore,
+  saveStore,
+  ensureGroup,
+  cleanPhone,
+  resolveStoredKey,
+  normalizeMemberDefaults,
+  upsertMember,
+  markMemberLeft,
+  recordMessageActivity,
+  addReport,
+  clearReports,
+  recordFakeTicketAttempt,
+  addToBlacklist,
+  isBlacklisted,
+  findPossibleAltOfBlacklisted,
+  setMemberVerified,
+  recordInvite,
+  getInviteCount,
+  formatDuration,
+  formatDate
+};
