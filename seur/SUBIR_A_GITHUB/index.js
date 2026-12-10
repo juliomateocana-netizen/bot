@@ -1007,7 +1007,17 @@ async function handlePrivateMessage(rawMsg) {
       saveStore(store);
       await sendText(
         senderJid,
-        `✅ ¡Listo! Ya puedes escribir en *${unlockedGroups.join(", ")}*.`
+        [
+          `✅ *¡Verificado/a!* Ya puedes escribir en *${unlockedGroups.join(", ")}*.`,
+          "",
+          `🛡️ *¿Qué hace este bot?*`,
+          `Hacemos de *intermediario seguro* para comprar y vender entradas sin estafas:`,
+          `1️⃣ Pon *!compra @vendedor <precio>* en el grupo.`,
+          `2️⃣ El vendedor nos pasa el *PDF original* y comprobamos que sea real y no esté duplicado.`,
+          `3️⃣ Pagas con nuestro enlace seguro y recibes el PDF al instante.`,
+          "",
+          `💡 Usa *!help* en el grupo para ver todos los comandos.`
+        ].join("\n")
       );
       return;
     }
