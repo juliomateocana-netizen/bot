@@ -22,6 +22,8 @@ const {
   addToBlacklist,
   isBlacklisted,
   findPossibleAltOfBlacklisted,
+  findDuplicateTicket,
+  registerUsedTicket,
   setMemberVerified,
   recordInvite
 } = require("./store");
@@ -44,12 +46,13 @@ const {
   getPendingStripeEscrows,
   getEscrowByStripeSessionId,
   saveTicketMedia,
-  loadTicketBuffer,
+  loadTicketBuffers,
   formatParty,
   formatEscrowStatusText
 } = require("./escrow");
 const {
   analyzeTicketPdf,
+  computePdfFingerprint,
   formatPdfCheckShort
 } = require("./pdfcheck");
 const {
@@ -60,6 +63,12 @@ const {
   createEscrowCheckoutSession,
   getCheckoutSession
 } = require("./stripepay");
+const {
+  classifyTradeIntent,
+  recordBuyRequest,
+  findInterestedBuyers,
+  formatInterestedBuyersDm
+} = require("./matchmaker");
 
 const GROUP_NAME_FILTER = (process.env.GROUP_NAME || "").trim().toLowerCase();
 const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS || 3) * 1000;
@@ -78,6 +87,8 @@ const FAKE_TICKET_BAN_THRESHOLD = 7;
 const store = ensureEscrowStore(loadStore());
 const lastReplyByUser = new Map();
 const lastAutoWarnByUser = new Map();
+const lastMatchDmByUser = new Map();
+const MATCH_DM_COOLDOWN_MS = 2 * 60 * 1000;
 const banPolls = new Map(); // pollId -> { groupId, groupName, target }
 const pollMessageStore = new Map(); // pollId -> WAMessage.message
 const processedMessageIds = new Set(); // Prevent duplicate command processing
@@ -822,8 +833,8 @@ async function completeEscrowByStripe(escrow, session) {
   if (escrow.status === ESCROW_STATUS.COMPLETED) return true;
   if (escrow.status === ESCROW_STATUS.CANCELLED) return false;
 
-  const ticket = loadTicketBuffer(escrow);
-  if (!ticket) {
+  const tickets = loadTicketBuffers(escrow);
+  if (tickets.length === 0) {
     console.error(`[STRIPE] Falta el PDF para entregar en ${escrow.id}`);
     return false;
   }
@@ -838,14 +849,22 @@ async function completeEscrowByStripe(escrow, session) {
   saveStore(store);
 
   const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+  const qty = escrow.quantity || tickets.length || 1;
 
   try {
-    await sendPrivateContent(escrow.buyer, {
-      document: ticket.buffer,
-      mimetype: ticket.mimetype,
-      fileName: ticket.filename,
-      caption: `🎟️ *¡Pago confirmado (${escrow.id})!*\nAquí tienes tu entrada en PDF. ¡Disfruta!`
-    });
+    for (let i = 0; i < tickets.length; i++) {
+      const t = tickets[i];
+      const caption =
+        tickets.length === 1
+          ? `🎟️ *¡Pago confirmado (${escrow.id})!*\nAquí tienes tu entrada en PDF. ¡Disfruta!`
+          : `🎟️ *Entrada ${i + 1}/${tickets.length} (${escrow.id})* — ¡Pago confirmado!`;
+      await sendPrivateContent(escrow.buyer, {
+        document: t.buffer,
+        mimetype: t.mimetype,
+        fileName: t.filename,
+        caption
+      });
+    }
   } catch (error) {
     console.error(`[STRIPE] Error enviando PDF al comprador (${escrow.id}):`, error.message || error);
   }
@@ -853,7 +872,7 @@ async function completeEscrowByStripe(escrow, session) {
   try {
     await sendPrivateText(
       escrow.seller,
-      `✅ *Compra ${escrow.id} pagada.*\nEl comprador ya pagó y recibió la entrada. El admin te enviará tus *${pricing.basePriceEur.toFixed(2)} €* en breve.`
+      `✅ *Compra ${escrow.id} pagada* (${qty} ${qty === 1 ? "entrada" : "entradas"}).\nEl comprador ya pagó y recibió el PDF. El admin te enviará tus *${pricing.basePriceEur.toFixed(2)} €* en breve.`
     );
   } catch (_) {}
 
@@ -861,7 +880,7 @@ async function completeEscrowByStripe(escrow, session) {
     await sendPrivateText(
       ESCROW_ADMIN_PHONE,
       [
-        `💰 *PAGO STRIPE RECIBIDO (${escrow.id})*`,
+        `💰 *PAGO STRIPE RECIBIDO (${escrow.id})* (${qty} ${qty === 1 ? "entrada" : "entradas"})`,
         `✅ PDF entregado automáticamente a *${formatParty(escrow.buyer)}*`,
         `💵 Cobrado: *${pricing.totalEur.toFixed(2)} €* (Tu 10%: *${pricing.feeEur.toFixed(2)} €*)`,
         `📤 Enviar al vendedor (*${formatParty(escrow.seller)}*): *${pricing.basePriceEur.toFixed(2)} €*`
@@ -869,7 +888,7 @@ async function completeEscrowByStripe(escrow, session) {
     );
   } catch (_) {}
 
-  console.log(`[STRIPE OK] ${escrow.id} pagada (${pricing.totalEur.toFixed(2)} €) y PDF entregado.`);
+  console.log(`[STRIPE OK] ${escrow.id} pagada (${pricing.totalEur.toFixed(2)} €) y ${tickets.length} PDF(s) entregados.`);
   return true;
 }
 
@@ -892,8 +911,8 @@ setInterval(async () => {
 async function confirmEscrowPayment(escrow, adminJid = "") {
   if (!escrow || escrow.status !== ESCROW_STATUS.WAITING_ADMIN_CONFIRM) return false;
 
-  const ticket = loadTicketBuffer(escrow);
-  if (!ticket) {
+  const tickets = loadTicketBuffers(escrow);
+  if (tickets.length === 0) {
     if (adminJid) await sendText(adminJid, `❌ Falta el PDF de *${escrow.id}*.`);
     return false;
   }
@@ -904,12 +923,19 @@ async function confirmEscrowPayment(escrow, adminJid = "") {
   saveStore(store);
 
   try {
-    await sendPrivateContent(escrow.buyer, {
-      document: ticket.buffer,
-      mimetype: ticket.mimetype,
-      fileName: ticket.filename,
-      caption: `🎟️ *¡Pago confirmado (${escrow.id})!* Aquí tienes tu entrada en PDF.`
-    });
+    for (let i = 0; i < tickets.length; i++) {
+      const t = tickets[i];
+      const caption =
+        tickets.length === 1
+          ? `🎟️ *¡Pago confirmado (${escrow.id})!* Aquí tienes tu entrada en PDF.`
+          : `🎟️ *Entrada ${i + 1}/${tickets.length} (${escrow.id})* — ¡Pago confirmado!`;
+      await sendPrivateContent(escrow.buyer, {
+        document: t.buffer,
+        mimetype: t.mimetype,
+        fileName: t.filename,
+        caption
+      });
+    }
   } catch (error) {
     console.error("Error enviando PDF al comprador:", error.message || error);
     if (adminJid) {
@@ -1150,24 +1176,74 @@ async function handlePrivateMessage(rawMsg) {
     return;
   }
 
+  // Duplicate ticket check (3-layer fingerprint: file + text/locator + QR/images)
+  const pdfFingerprint = computePdfFingerprint(pdfBuffer);
+  const duplicate = findDuplicateTicket(store, pdfFingerprint);
+  if (duplicate) {
+    await sendText(senderJid, "❌ Entrada ya registrada. No se permite enviar entradas duplicadas.");
+
+    const attempts = recordFakeTicketAttempt(
+      store,
+      targetEscrow.sourceGroupId,
+      targetEscrow.sourceGroupName,
+      targetEscrow.seller,
+      Date.now()
+    );
+    saveStore(store);
+
+    if (attempts > FAKE_TICKET_BAN_THRESHOLD) {
+      await sendAdminBanAlert({
+        groupId: targetEscrow.sourceGroupId,
+        groupName: targetEscrow.sourceGroupName,
+        target: targetEscrow.seller,
+        reasonText: `Intento repetido de reenviar entrada duplicada (${duplicate.reason}, original: ${duplicate.entry.escrowId || "previa"}; ${attempts} intentos).`
+      });
+    }
+    return;
+  }
+
+  // Register ticket permanently so it can NEVER be reused again
+  registerUsedTicket(store, pdfFingerprint, {
+    escrowId: targetEscrow.id,
+    sellerKey: targetEscrow.seller.key,
+    sellerPhone: targetEscrow.seller.phone
+  });
+
   saveTicketMedia(targetEscrow, {
     mimetype: "application/pdf",
     data: pdfBuffer.toString("base64"),
     filename: mediaPart.fileName || `entrada_${targetEscrow.id}.pdf`
   });
   targetEscrow.pdfCheck = pdfCheck;
+
+  const neededQty = targetEscrow.quantity || 1;
+  const receivedQty = Array.isArray(targetEscrow.tickets) ? targetEscrow.tickets.length : 1;
+
+  // If multi-ticket escrow still needs more PDFs, wait for the rest before sending payment link
+  if (receivedQty < neededQty) {
+    saveStore(store);
+    const remaining = neededQty - receivedQty;
+    await sendText(
+      senderJid,
+      `✅ Entrada *${receivedQty}/${neededQty}* verificada y guardada (*${targetEscrow.id}*).\n📄 Envía el siguiente PDF (${remaining === 1 ? "falta 1" : `faltan ${remaining}`}).`
+    );
+    return;
+  }
+
   targetEscrow.status = ESCROW_STATUS.TICKET_RECEIVED;
   saveStore(store);
+
+  const qtyText = neededQty > 1 ? `${neededQty} PDFs` : "PDF";
 
   if (pdfCheck.verdict === "SOSPECHOSO") {
     await sendText(
       senderJid,
-      `⚠️ PDF guardado (*${targetEscrow.id}*), pero con alertas:\n${formatPdfCheckShort(pdfCheck)}\nSe ha avisado al comprador y al admin.`
+      `⚠️ ${qtyText} guardados (*${targetEscrow.id}*), pero con alertas:\n${formatPdfCheckShort(pdfCheck)}\nSe ha avisado al comprador y al admin.`
     );
   } else {
     await sendText(
       senderJid,
-      `✅ *PDF verificado y guardado (${targetEscrow.id})*\n${formatPdfCheckShort(pdfCheck)}\nYa avisé al comprador para que pague.`
+      `✅ *${qtyText} verificados y guardados (${targetEscrow.id})*\n${formatPdfCheckShort(pdfCheck)}\nYa avisé al comprador para que pague.`
     );
   }
 
@@ -1177,8 +1253,8 @@ async function handlePrivateMessage(rawMsg) {
 
   const headerLine =
     pdfCheck.verdict === "SOSPECHOSO"
-      ? `⚠️ *Entrada asegurada con alertas (${targetEscrow.id})*`
-      : `✅ *Entrada asegurada (${targetEscrow.id})*`;
+      ? `⚠️ *${neededQty > 1 ? `${neededQty} entradas aseguradas` : "Entrada asegurada"} con alertas (${targetEscrow.id})*`
+      : `✅ *${neededQty > 1 ? `${neededQty} entradas aseguradas` : "Entrada asegurada"} (${targetEscrow.id})*`;
 
   // If escrow has a price and Stripe is configured -> create automatic Stripe Checkout link (+10% fee)
   if (targetEscrow.pricing && getStripeKey()) {
@@ -1275,8 +1351,35 @@ async function handleGroupMessage(rawMsg) {
   const senderRecord = recordMessageActivity(store, groupId, groupName, sender, Date.now());
   saveStore(store);
 
-  // Auto anti-scam alert on suspicious ticket sales
+  // Non-command group messages -> Matchmaker (compro <-> vendo) + Auto anti-scam
   if (!body.startsWith("!")) {
+    const groupObj = ensureGroup(store, groupId, groupName);
+    const tradeIntent = classifyTradeIntent(body);
+
+    if (tradeIntent === "buy") {
+      recordBuyRequest(groupObj, { sender, text: body, timestamp: Date.now() });
+      saveStore(store);
+    } else if (tradeIntent === "sell") {
+      const { matches } = findInterestedBuyers(groupObj, {
+        sellerKey: sender.key,
+        text: body,
+        now: Date.now()
+      });
+
+      if (matches.length > 0) {
+        const matchKey = `${groupId}:${sender.key}`;
+        const lastDm = lastMatchDmByUser.get(matchKey) || 0;
+        if (Date.now() - lastDm >= MATCH_DM_COOLDOWN_MS) {
+          lastMatchDmByUser.set(matchKey, Date.now());
+          try {
+            await sendPrivateText(sender, formatInterestedBuyersDm(matches, Date.now()));
+          } catch (err) {
+            console.error("Error enviando aviso de compradores interesados:", err.message || err);
+          }
+        }
+      }
+    }
+
     if (!AUTO_ANTI_SCAM || !senderRecord || senderRecord.verified) return;
 
     const msgCheck = detectSuspiciousMessage(body);
@@ -1338,7 +1441,7 @@ async function handleGroupMessage(rawMsg) {
       sender,
       [
         `🎟️ *${groupName}* — Comandos:`,
-        `• *!compra @vendedor <precio>* — Compra segura con PDF + pago Stripe`,
+        `• *!compra @vendedor <precio> [cantidad]* — Compra segura con PDF + pago Stripe`,
         `• *!sospechosos* — Ver cuentas con alertas o reportes`,
         `• *!reportar @user motivo* — Reportar a un posible estafador`,
         `• *!help* — Ver esta lista`,
@@ -1348,38 +1451,48 @@ async function handleGroupMessage(rawMsg) {
     return;
   }
 
-  // 1. !compra @vendedor <precio>
+  // 1. !compra @vendedor <precio> [cantidad]
   if (command === "!compra") {
     const argTokens = args.split(/\s+/).filter(Boolean);
     if (!args && mentionedJids.length === 0) {
-      await replyPrivately(rawMsg, sender, "❗ Uso: `!compra @vendedor <precio>`\nEjemplo: `!compra @vendedor 20`");
+      await replyPrivately(
+        rawMsg,
+        sender,
+        "❗ Uso: `!compra @vendedor <precio> [cantidad]`\nEjemplos: `!compra @vendedor 20` o `!compra @vendedor 40 2`"
+      );
       return;
     }
 
-    // Extract agreed price from the last token (or any numeric token that isn't the mention/phone)
+    // Parse price (required) and optional quantity (defaults to 1)
     let priceEur = null;
+    let quantity = 1;
     let sellerQuery = "";
-    if (mentionedJids.length > 0) {
-      const nonMentionTokens = argTokens.filter((t) => !t.startsWith("@"));
-      for (const tok of nonMentionTokens) {
-        const parsed = parsePriceEur(tok);
-        if (parsed !== null) {
-          priceEur = parsed;
-          break;
-        }
-      }
-    } else if (argTokens.length >= 2) {
-      sellerQuery = argTokens[0];
-      priceEur = parsePriceEur(argTokens[argTokens.length - 1]);
-    } else {
+
+    const extraTokens = mentionedJids.length > 0
+      ? argTokens.filter((t) => !t.startsWith("@"))
+      : argTokens.slice(1);
+
+    if (mentionedJids.length === 0) {
       sellerQuery = argTokens[0] || "";
+    }
+
+    if (extraTokens.length >= 1) {
+      priceEur = parsePriceEur(extraTokens[0]);
+    }
+    if (extraTokens.length >= 2) {
+      const parsedQty = Number(extraTokens[1]);
+      if (!Number.isInteger(parsedQty) || parsedQty < 1 || parsedQty > 20) {
+        await replyPrivately(rawMsg, sender, "❗ La cantidad de entradas debe ser un número entero entre 1 y 20.");
+        return;
+      }
+      quantity = parsedQty;
     }
 
     if (priceEur === null) {
       await replyPrivately(
         rawMsg,
         sender,
-        "❗ Indica el precio acordado en euros.\nEjemplo: `!compra @vendedor 20`"
+        "❗ Indica el precio acordado en euros.\nEjemplos: `!compra @vendedor 20` o `!compra @vendedor 40 2`"
       );
       return;
     }
@@ -1398,7 +1511,8 @@ async function handleGroupMessage(rawMsg) {
 
     const sellerJid = getPrivateJid(seller);
     const pricing = calculateCommission(priceEur, 0.1);
-    console.log(`[COMPRA] comprador=${sender.key} vendedor=${seller.key} (${sellerJid}) precio=${pricing.basePriceEur}€ total=${pricing.totalEur}€`);
+    const qtyLabel = quantity === 1 ? "1 entrada" : `${quantity} entradas`;
+    console.log(`[COMPRA] comprador=${sender.key} vendedor=${seller.key} (${sellerJid}) qty=${quantity} precio=${pricing.basePriceEur}€ total=${pricing.totalEur}€`);
     if (!sellerJid) {
       await replyPrivately(rawMsg, sender, "❌ No pude abrir privado con el vendedor.");
       return;
@@ -1409,16 +1523,18 @@ async function handleGroupMessage(rawMsg) {
       sourceGroupName: groupName,
       buyer: sender,
       seller,
-      pricing
+      pricing,
+      quantity
     });
     saveStore(store);
 
+    const sellerPrompt = quantity === 1
+      ? `🎟️ *Compra Segura ${escrow.id}* (*1 entrada · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF). _(O escribe \`!cancelar\`)_`
+      : `🎟️ *Compra Segura ${escrow.id}* (*${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere *${qtyLabel}*.\n📄 Adjunta aquí los *${quantity} PDFs originales* uno a uno. _(O escribe \`!cancelar\`)_`;
+
     let sellerNotifiedPrivately = false;
     try {
-      await sendPrivateText(
-        seller,
-        `🎟️ *Compra Segura ${escrow.id}* (*${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF, se verificará automáticamente). _(O escribe \`!cancelar\`)_`
-      );
+      await sendPrivateText(seller, sellerPrompt);
       sellerNotifiedPrivately = true;
     } catch (err) {
       console.error("No se pudo abrir privado frío al vendedor:", err.message || err);
@@ -1428,7 +1544,7 @@ async function handleGroupMessage(rawMsg) {
       await replyPrivately(
         rawMsg,
         sender,
-        `🛡️ *${escrow.id} iniciada* con *${formatParty(escrow.seller)}*.\n💶 Precio: *${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*).\n📩 Ya le pedí el *PDF* al vendedor. Te mandaré el link de pago aquí cuando pase la verificación.`
+        `🛡️ *${escrow.id} iniciada* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: *${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*).\n📩 Ya le pedí ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`} al vendedor. Te mandaré el link de pago aquí cuando pasen la verificación.`
       );
     } else {
       const botPhone = getBotPhoneDigits();
@@ -1439,7 +1555,7 @@ async function handleGroupMessage(rawMsg) {
       await sock.sendMessage(
         groupId,
         {
-          text: `🛡️ *Compra Segura ${escrow.id} abierta* (${pricing.basePriceEur.toFixed(2)} €)\n${mentionTag}, ábreme privado y mándame el *PDF original* de la entrada.${waLink}`,
+          text: `🛡️ *Compra Segura ${escrow.id} abierta* (${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €)\n${mentionTag}, ábreme privado y mándame ${quantity === 1 ? "el *PDF original*" : `los *${quantity} PDFs originales*`}.${waLink}`,
           mentions: sellerMentionJid ? [sellerMentionJid] : []
         },
         { quoted: rawMsg }

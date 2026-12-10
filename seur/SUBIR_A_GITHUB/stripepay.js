@@ -56,10 +56,15 @@ async function createEscrowCheckoutSession({ escrow, basePriceEur }) {
   params.append("success_url", `${baseUrl}/pago-ok?session_id={CHECKOUT_SESSION_ID}&escrow=${encodeURIComponent(escrow.id)}`);
   params.append("cancel_url", `${baseUrl}/pago-cancelado?escrow=${encodeURIComponent(escrow.id)}`);
 
+  const qty = escrow.quantity || 1;
+  const ticketLabel = qty > 1
+    ? `${qty} entradas Masa Universitaria (${escrow.id})`
+    : `Entrada Masa Universitaria (${escrow.id})`;
+
   // Line item 1: Ticket price
   params.append("line_items[0][price_data][currency]", "eur");
   params.append("line_items[0][price_data][unit_amount]", String(pricing.baseCents));
-  params.append("line_items[0][price_data][product_data][name]", `Entrada Masa Universitaria (${escrow.id})`);
+  params.append("line_items[0][price_data][product_data][name]", ticketLabel);
   params.append("line_items[0][quantity]", "1");
 
   // Line item 2: 10% Compra Segura fee

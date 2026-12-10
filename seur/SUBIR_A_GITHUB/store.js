@@ -7,7 +7,8 @@ const DATA_FILE = path.join(DATA_DIR, "data.json");
 function createEmptyStore() {
   return {
     groups: {},
-    blacklist: {}
+    blacklist: {},
+    usedTickets: []
   };
 }
 
@@ -265,6 +266,44 @@ function findPossibleAltOfBlacklisted(store, userInfo) {
   return null;
 }
 
+function findDuplicateTicket(store, fingerprint) {
+  if (!fingerprint) return null;
+  if (!Array.isArray(store.usedTickets)) store.usedTickets = [];
+  for (const entry of store.usedTickets) {
+    if (!entry) continue;
+    if (fingerprint.fileHash && entry.fileHash && fingerprint.fileHash === entry.fileHash) {
+      return { reason: "archivo exacto", entry };
+    }
+    if (fingerprint.textHash && entry.textHash && fingerprint.textHash === entry.textHash) {
+      return { reason: "mismos datos/localizador", entry };
+    }
+    if (
+      fingerprint.imagesCombinedHash &&
+      entry.imagesCombinedHash &&
+      fingerprint.imagesCombinedHash === entry.imagesCombinedHash
+    ) {
+      return { reason: "mismo QR/imágenes", entry };
+    }
+  }
+  return null;
+}
+
+function registerUsedTicket(store, fingerprint, info = {}) {
+  if (!fingerprint || !fingerprint.fileHash) return null;
+  if (!Array.isArray(store.usedTickets)) store.usedTickets = [];
+  const record = {
+    fileHash: fingerprint.fileHash,
+    textHash: fingerprint.textHash || "",
+    imagesCombinedHash: fingerprint.imagesCombinedHash || "",
+    escrowId: info.escrowId || "",
+    sellerKey: info.sellerKey || "",
+    sellerPhone: info.sellerPhone || "",
+    registeredAt: Date.now()
+  };
+  store.usedTickets.push(record);
+  return record;
+}
+
 function setMemberVerified(store, groupId, groupName, targetInfo, verified, adminKey = "", timestamp = Date.now()) {
   const member = upsertMember(store, groupId, groupName, targetInfo, {
     timestamp,
@@ -389,6 +428,8 @@ module.exports = {
   addToBlacklist,
   isBlacklisted,
   findPossibleAltOfBlacklisted,
+  findDuplicateTicket,
+  registerUsedTicket,
   setMemberVerified,
   recordInvite,
   getInviteCount,

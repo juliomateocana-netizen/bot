@@ -22,11 +22,12 @@ function ensureEscrowStore(store) {
   return store;
 }
 
-function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller, pricing = null }) {
+function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller, pricing = null, quantity = 1 }) {
   ensureEscrowStore(store);
   const num = store.nextEscrowNumber;
   store.nextEscrowNumber += 1;
 
+  const qty = Math.max(1, Math.min(20, Number(quantity) || 1));
   const id = `CS-${num}`;
   const escrow = {
     id,
@@ -34,6 +35,7 @@ function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller, pr
     sourceGroupName: sourceGroupName || "Masa Universitaria",
     status: ESCROW_STATUS.WAITING_TICKET,
     createdAt: Date.now(),
+    quantity: qty,
     pricing: pricing || null,
     buyer: {
       key: buyer.key,
@@ -50,6 +52,7 @@ function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller, pr
       rawId: seller.rawId || ""
     },
     ticket: null,
+    tickets: [],
     stripeSessionId: null,
     stripeCheckoutUrl: null,
     adminPollMsgId: null,
@@ -158,32 +161,51 @@ function saveTicketMedia(escrow, media) {
   if (!fs.existsSync(TICKETS_DIR)) {
     fs.mkdirSync(TICKETS_DIR, { recursive: true });
   }
+  if (!Array.isArray(escrow.tickets)) {
+    escrow.tickets = escrow.ticket ? [escrow.ticket] : [];
+  }
+  const index = escrow.tickets.length + 1;
   const ext = extensionFromMime(media.mimetype);
-  const safeFilename = `${escrow.id}_${Date.now()}.${ext}`;
+  const safeFilename = `${escrow.id}_${index}_${Date.now()}.${ext}`;
   const filePath = path.join(TICKETS_DIR, safeFilename);
 
   const buffer = Buffer.from(media.data, "base64");
   fs.writeFileSync(filePath, buffer);
 
-  escrow.ticket = {
+  const saved = {
     filePath,
     mimetype: media.mimetype || "application/octet-stream",
-    filename: media.filename || `entrada_${escrow.id}.${ext}`,
+    filename: media.filename || `entrada_${escrow.id}_${index}.${ext}`,
     receivedAt: Date.now()
   };
 
-  return escrow.ticket;
+  escrow.ticket = saved;
+  escrow.tickets.push(saved);
+
+  return saved;
+}
+
+function loadTicketBuffers(escrow) {
+  if (!escrow) return [];
+  const list = Array.isArray(escrow.tickets) && escrow.tickets.length > 0
+    ? escrow.tickets
+    : (escrow.ticket ? [escrow.ticket] : []);
+
+  const result = [];
+  for (const item of list) {
+    if (!item || !item.filePath || !fs.existsSync(item.filePath)) continue;
+    result.push({
+      buffer: fs.readFileSync(item.filePath),
+      mimetype: item.mimetype || "application/pdf",
+      filename: item.filename || `entrada_${escrow.id}.pdf`
+    });
+  }
+  return result;
 }
 
 function loadTicketBuffer(escrow) {
-  if (!escrow || !escrow.ticket || !escrow.ticket.filePath) return null;
-  if (!fs.existsSync(escrow.ticket.filePath)) return null;
-
-  return {
-    buffer: fs.readFileSync(escrow.ticket.filePath),
-    mimetype: escrow.ticket.mimetype || "application/pdf",
-    filename: escrow.ticket.filename || `entrada_${escrow.id}.pdf`
-  };
+  const all = loadTicketBuffers(escrow);
+  return all[0] || null;
 }
 
 function loadTicketMedia(escrow, MessageMedia) {
@@ -232,6 +254,7 @@ module.exports = {
   getEscrowByStripeSessionId,
   saveTicketMedia,
   loadTicketBuffer,
+  loadTicketBuffers,
   loadTicketMedia,
   formatParty,
   formatEscrowStatusText

@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const zlib = require("zlib");
 
 const EDITOR_SOFTWARE_PATTERNS = [
@@ -435,6 +436,83 @@ function analyzeTicketPdf(buffer) {
   };
 }
 
+function extractRawImageStreamHashes(buffer) {
+  const latin1 = buffer.toString("latin1");
+  const hashes = [];
+  let cursor = 0;
+
+  while (cursor < latin1.length) {
+    const streamIdx = latin1.indexOf("stream", cursor);
+    if (streamIdx === -1) break;
+
+    const dictStart = Math.max(0, streamIdx - 400);
+    const dictSlice = latin1.slice(dictStart, streamIdx);
+    const isImageStream = /\/Subtype\s*\/Image\b/.test(dictSlice);
+
+    let dataStart = streamIdx + 6;
+    if (latin1[dataStart] === "\r" && latin1[dataStart + 1] === "\n") dataStart += 2;
+    else if (latin1[dataStart] === "\n" || latin1[dataStart] === "\r") dataStart += 1;
+    else {
+      cursor = streamIdx + 6;
+      continue;
+    }
+
+    const endStreamIdx = latin1.indexOf("endstream", dataStart);
+    if (endStreamIdx === -1) break;
+    cursor = endStreamIdx + 9;
+
+    if (!isImageStream) continue;
+    const rawBytes = buffer.subarray(dataStart, endStreamIdx);
+    if (rawBytes.length >= 64) {
+      hashes.push(crypto.createHash("sha256").update(rawBytes).digest("hex"));
+    }
+  }
+
+  return hashes;
+}
+
+function extractNormalizedTextFromStreams(streams) {
+  const chunks = [];
+  for (const content of streams) {
+    // Match literal PDF text strings `(text) Tj` and arrays `[(a) -10 (b)] TJ`
+    const literalMatches = content.match(/\((?:\\.|[^\\)])*\)/g);
+    if (literalMatches) {
+      for (const m of literalMatches) {
+        const clean = decodePdfLiteralString(m);
+        if (clean) chunks.push(clean);
+      }
+    }
+  }
+  return chunks.join(" ").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/**
+ * Computes a 3-layer fingerprint to uniquely identify a ticket PDF:
+ * 1) fileHash: exact SHA-256 of the raw PDF bytes
+ * 2) textHash: SHA-256 of all extracted text (ticket ID, locator, name, seat)
+ * 3) imagesCombinedHash: SHA-256 of all embedded image streams (includes QR code)
+ */
+function computePdfFingerprint(buffer) {
+  const fileHash = crypto.createHash("sha256").update(buffer).digest("hex");
+
+  const streams = extractContentStreams(buffer);
+  const normalizedText = extractNormalizedTextFromStreams(streams);
+  const textHash = normalizedText.length >= 12
+    ? crypto.createHash("sha256").update(Buffer.from(normalizedText, "utf8")).digest("hex")
+    : "";
+
+  const imgHashes = extractRawImageStreamHashes(buffer);
+  const imagesCombinedHash = imgHashes.length > 0
+    ? crypto.createHash("sha256").update(imgHashes.sort().join("|")).digest("hex")
+    : "";
+
+  return {
+    fileHash,
+    textHash,
+    imagesCombinedHash
+  };
+}
+
 function formatPdfCheckShort(result) {
   const issues = [...result.redFlags, ...result.warnings];
   if (issues.length === 0) {
@@ -445,5 +523,6 @@ function formatPdfCheckShort(result) {
 
 module.exports = {
   analyzeTicketPdf,
+  computePdfFingerprint,
   formatPdfCheckShort
 };
