@@ -68,6 +68,8 @@ const lastReplyByUser = new Map();
 const lastAutoWarnByUser = new Map();
 const banPolls = new Map(); // pollId -> { groupId, groupName, target }
 const pollMessageStore = new Map(); // pollId -> WAMessage.message
+const lidToPhoneCache = new Map(); // lid -> phone digits
+const phoneToLidCache = new Map(); // phone digits -> lid
 
 let sock = null;
 let baileysApi = null;
@@ -137,6 +139,14 @@ function phoneToJid(phone) {
   return digits ? `${digits}@s.whatsapp.net` : "";
 }
 
+function cacheLidPhone(lid, phone) {
+  const cleanP = cleanPhone(phone);
+  if (lid && isLidJid(lid) && cleanP) {
+    lidToPhoneCache.set(lid, cleanP);
+    phoneToLidCache.set(cleanP, lid);
+  }
+}
+
 function identityFromJid(jid, extra = {}) {
   const normalized = jid ? String(jid) : "";
   let phone = cleanPhone(extra.phone || "");
@@ -150,6 +160,17 @@ function identityFromJid(jid, extra = {}) {
   }
   if (!lid && extra.altJid && isLidJid(extra.altJid)) {
     lid = String(extra.altJid);
+  }
+
+  // Enrich from global LID <-> Phone cache
+  if (!phone && lid && lidToPhoneCache.has(lid)) {
+    phone = lidToPhoneCache.get(lid);
+  }
+  if (!lid && phone && phoneToLidCache.has(phone)) {
+    lid = phoneToLidCache.get(phone);
+  }
+  if (lid && phone) {
+    cacheLidPhone(lid, phone);
   }
 
   const key = phone || lid || normalized;
@@ -178,15 +199,50 @@ function isEscrowAdmin(identity) {
   );
 }
 
-function getPrivateJid(partyOrPhone) {
-  if (!partyOrPhone) return "";
+function getCandidatePrivateJids(partyOrPhone) {
+  const list = [];
+  const push = (j) => {
+    if (j && !list.includes(j)) list.push(j);
+  };
+  if (!partyOrPhone) return list;
   if (typeof partyOrPhone === "string") {
-    return partyOrPhone.includes("@") ? partyOrPhone : phoneToJid(partyOrPhone);
+    push(partyOrPhone.includes("@") ? partyOrPhone : phoneToJid(partyOrPhone));
+    return list;
   }
-  if (partyOrPhone.phone) return phoneToJid(partyOrPhone.phone);
-  if (partyOrPhone.rawId) return partyOrPhone.rawId;
-  if (partyOrPhone.lid) return partyOrPhone.lid;
-  return "";
+  const phone = partyOrPhone.phone || (partyOrPhone.lid && lidToPhoneCache.get(partyOrPhone.lid)) || "";
+  if (phone) push(phoneToJid(phone));
+  if (partyOrPhone.rawId && String(partyOrPhone.rawId).endsWith("@s.whatsapp.net")) push(partyOrPhone.rawId);
+  if (partyOrPhone.participantJid && String(partyOrPhone.participantJid).endsWith("@s.whatsapp.net")) push(partyOrPhone.participantJid);
+  if (partyOrPhone.lid) push(partyOrPhone.lid);
+  if (partyOrPhone.rawId) push(partyOrPhone.rawId);
+  if (partyOrPhone.participantJid) push(partyOrPhone.participantJid);
+  return list;
+}
+
+function getPrivateJid(partyOrPhone) {
+  const candidates = getCandidatePrivateJids(partyOrPhone);
+  return candidates[0] || "";
+}
+
+async function sendPrivateText(partyOrPhone, text) {
+  const candidates = getCandidatePrivateJids(partyOrPhone);
+  let lastErr = null;
+  for (const jid of candidates) {
+    try {
+      await sendText(jid, text);
+      return jid;
+    } catch (err) {
+      lastErr = err;
+      console.error(`Fallo enviando privado a ${jid}:`, err.message || err);
+    }
+  }
+  if (lastErr) throw lastErr;
+  throw new Error("No valid private JID");
+}
+
+function getBotPhoneDigits() {
+  if (!sock || !sock.user || !sock.user.id) return "";
+  return cleanPhone(jidUser(sock.user.id));
 }
 
 function unwrapMessage(message) {
@@ -278,19 +334,16 @@ async function sendPoll(jid, name, values) {
 }
 
 async function replyPrivately(rawMsg, sender, text) {
-  const userJid = getPrivateJid(sender);
-  if (userJid) {
+  try {
+    const sentJid = await sendPrivateText(sender, text);
     try {
-      await sendText(userJid, text);
-      try {
-        await sock.sendMessage(rawMsg.key.remoteJid, {
-          react: { text: "📩", key: rawMsg.key }
-        });
-      } catch (_) {}
-      return userJid;
-    } catch (error) {
-      console.error("No se pudo responder por privado:", error.message || error);
-    }
+      await sock.sendMessage(rawMsg.key.remoteJid, {
+        react: { text: "📩", key: rawMsg.key }
+      });
+    } catch (_) {}
+    return sentJid;
+  } catch (error) {
+    console.error("No se pudo responder por privado:", error.message || error);
   }
   await sendText(rawMsg.key.remoteJid, text, rawMsg);
   return "";
@@ -831,12 +884,29 @@ async function handlePrivateMessage(rawMsg) {
   }
 
   // 5) Seller uploading ticket in private — MUST BE PDF + FORENSIC CHECK
-  const pendingEscrows = getPendingTicketEscrowsForSeller(store, sender);
+  let pendingEscrows = getPendingTicketEscrowsForSeller(store, sender);
+
+  // If seller tapped the wa.me link with "CS-X" and their phone wasn't resolved in the group yet
+  const codeMatch = body.match(/\bCS-\d+\b/i);
+  if (pendingEscrows.length === 0 && codeMatch) {
+    const byCode = getEscrowById(store, codeMatch[0]);
+    if (byCode && byCode.status === ESCROW_STATUS.WAITING_TICKET && !byCode.seller.phone && !matchesUser(byCode.buyer, sender)) {
+      if (byCode.seller.lid && sender.phone) {
+        cacheLidPhone(byCode.seller.lid, sender.phone);
+      }
+      byCode.seller.phone = sender.phone || byCode.seller.phone;
+      byCode.seller.rawId = sender.rawId || byCode.seller.rawId;
+      if (sender.name && !byCode.seller.name) byCode.seller.name = sender.name;
+      saveStore(store);
+      pendingEscrows = [byCode];
+    }
+  }
+
   if (pendingEscrows.length === 0) return;
 
   const mediaPart = getMediaPart(rawMsg);
   if (!mediaPart) {
-    await sendText(senderJid, `📄 Adjunta la entrada en formato *PDF* (${pendingEscrows[0].id}).`);
+    await sendText(senderJid, `📄 Adjunta aquí la entrada en formato *PDF* para *${pendingEscrows[0].id}*.`);
     return;
   }
 
@@ -1073,24 +1143,38 @@ async function handleGroupMessage(rawMsg) {
     });
     saveStore(store);
 
+    let sellerNotifiedPrivately = false;
     try {
-      await sendText(
-        sellerJid,
+      await sendPrivateText(
+        seller,
         `🎟️ *Compra Segura ${escrow.id}*\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF, se verificará automáticamente). _(O escribe \`!cancelar\`)_`
       );
+      sellerNotifiedPrivately = true;
     } catch (err) {
-      console.error("Error enviando privado al vendedor:", err.message || err);
-      escrow.status = ESCROW_STATUS.CANCELLED;
-      saveStore(store);
-      await replyPrivately(rawMsg, sender, "❌ No pude escribir al vendedor. Pídele que me hable primero.");
-      return;
+      console.error("No se pudo abrir privado frío al vendedor:", err.message || err);
     }
 
-    await replyPrivately(
-      rawMsg,
-      sender,
-      `🛡️ *${escrow.id} iniciada* con *${formatParty(escrow.seller)}*.\n📩 Ya le pedí el *PDF* por privado. Te aviso aquí cuando pase la verificación.`
-    );
+    if (sellerNotifiedPrivately) {
+      await replyPrivately(
+        rawMsg,
+        sender,
+        `🛡️ *${escrow.id} iniciada* con *${formatParty(escrow.seller)}*.\n📩 Ya le pedí el *PDF* por privado. Te aviso aquí cuando pase la verificación.`
+      );
+    } else {
+      const botPhone = getBotPhoneDigits();
+      const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=${escrow.id}` : "";
+      const sellerMentionJid = seller.participantJid || seller.rawId || seller.lid;
+      const mentionTag = sellerMentionJid ? `@${jidUser(sellerMentionJid)}` : formatParty(escrow.seller);
+
+      await sock.sendMessage(
+        groupId,
+        {
+          text: `🛡️ *Compra Segura ${escrow.id} abierta*\n${mentionTag}, ábreme privado y mándame el *PDF original* de la entrada.${waLink}`,
+          mentions: sellerMentionJid ? [sellerMentionJid] : []
+        },
+        { quoted: rawMsg }
+      );
+    }
     return;
   }
 
@@ -1291,6 +1375,21 @@ async function startBot() {
   });
 
   sock.ev.on("creds.update", saveCreds);
+
+  // Learn LID <-> Phone mappings automatically from WhatsApp contacts sync
+  const ingestContacts = (contacts) => {
+    for (const c of contacts || []) {
+      const pJid = (c.jid && String(c.jid).endsWith("@s.whatsapp.net") && c.jid) ||
+        (c.id && String(c.id).endsWith("@s.whatsapp.net") && c.id) || "";
+      const lJid = (c.lid && isLidJid(c.lid) && c.lid) ||
+        (c.id && isLidJid(c.id) && c.id) || "";
+      if (lJid && pJid) {
+        cacheLidPhone(lJid, jidUser(pJid));
+      }
+    }
+  };
+  sock.ev.on("contacts.upsert", ingestContacts);
+  sock.ev.on("contacts.update", ingestContacts);
 
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
