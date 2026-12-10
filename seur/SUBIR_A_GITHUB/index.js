@@ -41,6 +41,8 @@ const {
   getPendingAdminConfirmEscrows,
   getEscrowByAdminPollId,
   getEscrowByBuyerPollId,
+  getPendingStripeEscrows,
+  getEscrowByStripeSessionId,
   saveTicketMedia,
   loadTicketBuffer,
   formatParty,
@@ -50,6 +52,13 @@ const {
   analyzeTicketPdf,
   formatPdfCheckShort
 } = require("./pdfcheck");
+const {
+  getStripeKey,
+  parsePriceEur,
+  calculateCommission,
+  createEscrowCheckoutSession,
+  getCheckoutSession
+} = require("./stripepay");
 
 const GROUP_NAME_FILTER = (process.env.GROUP_NAME || "").trim().toLowerCase();
 const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS || 3) * 1000;
@@ -83,13 +92,81 @@ if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-// Lightweight HTTP server for Render health checks (/health) and browser QR scan (/qr)
-const server = http.createServer((req, res) => {
-  const urlPath = (req.url || "/").split("?")[0];
+// Lightweight HTTP server for Render health checks (/health), QR scan (/qr) and Stripe payment return (/pago-ok, /stripe-webhook)
+const server = http.createServer(async (req, res) => {
+  const parsedUrl = new URL(req.url || "/", `http://localhost:${PORT}`);
+  const urlPath = parsedUrl.pathname;
 
   if (urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ ok: true, status: botStatus, bot: BOT_NAME }));
+    res.end(JSON.stringify({ ok: true, status: botStatus, bot: BOT_NAME, stripeConfigured: Boolean(getStripeKey()) }));
+    return;
+  }
+
+  if (urlPath === "/pago-ok") {
+    const sessionId = parsedUrl.searchParams.get("session_id") || "";
+    const escrowParam = parsedUrl.searchParams.get("escrow") || "";
+    let delivered = false;
+
+    try {
+      if (sessionId) {
+        const session = await getCheckoutSession(sessionId);
+        if (session && session.payment_status === "paid") {
+          const escrow =
+            getEscrowByStripeSessionId(store, sessionId) ||
+            getEscrowById(store, (session.metadata && session.metadata.escrowId) || escrowParam);
+          if (escrow) {
+            delivered = await completeEscrowByStripe(escrow, session);
+          }
+        }
+      }
+    } catch (err) {
+      console.error("Error verificando /pago-ok:", err.message || err);
+    }
+
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(
+      `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Pago completado — ${BOT_NAME}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h1 style="color:#4ade80;">✅ ¡Pago confirmado!</h1><p>${delivered ? "Ya te hemos enviado tu entrada en PDF por WhatsApp." : "Estamos enviando tu entrada en PDF por WhatsApp ahora mismo. Revisa tu chat."}</p></body></html>`
+    );
+    return;
+  }
+
+  if (urlPath === "/pago-cancelado") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(
+      `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Pago cancelado — ${BOT_NAME}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h1 style="color:#f87171;">❌ Pago cancelado</h1><p>Puedes volver a WhatsApp para reintentar el pago o escribir <b>!cancelar</b>.</p></body></html>`
+    );
+    return;
+  }
+
+  if (urlPath === "/stripe-webhook" && req.method === "POST") {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      try {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        const event = JSON.parse(rawBody);
+        if (event && event.type === "checkout.session.completed" && event.data && event.data.object && event.data.object.id) {
+          const sessionId = event.data.object.id;
+          // Always verify directly with Stripe API
+          const verifiedSession = await getCheckoutSession(sessionId);
+          if (verifiedSession && verifiedSession.payment_status === "paid") {
+            const escrow =
+              getEscrowByStripeSessionId(store, sessionId) ||
+              getEscrowById(store, verifiedSession.metadata && verifiedSession.metadata.escrowId);
+            if (escrow) {
+              await completeEscrowByStripe(escrow, verifiedSession);
+            }
+          }
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ received: true }));
+      } catch (err) {
+        console.error("Error en /stripe-webhook:", err.message || err);
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid payload" }));
+      }
+    });
     return;
   }
 
@@ -722,6 +799,78 @@ async function cancelEscrowByParty(escrow, actorIdentity, actorJid) {
   return true;
 }
 
+async function completeEscrowByStripe(escrow, session) {
+  if (!escrow) return false;
+  if (escrow.status === ESCROW_STATUS.COMPLETED) return true;
+  if (escrow.status === ESCROW_STATUS.CANCELLED) return false;
+
+  const ticket = loadTicketBuffer(escrow);
+  if (!ticket) {
+    console.error(`[STRIPE] Falta el PDF para entregar en ${escrow.id}`);
+    return false;
+  }
+
+  // Mark completed immediately to prevent duplicate delivery
+  escrow.status = ESCROW_STATUS.COMPLETED;
+  escrow.completedAt = Date.now();
+  escrow.paidViaStripe = true;
+  escrow.stripePaymentIntent = (session && session.payment_intent) || null;
+  escrow.buyerPollMsgId = null;
+  escrow.adminPollMsgId = null;
+  saveStore(store);
+
+  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+
+  try {
+    await sendPrivateContent(escrow.buyer, {
+      document: ticket.buffer,
+      mimetype: ticket.mimetype,
+      fileName: ticket.filename,
+      caption: `🎟️ *¡Pago confirmado (${escrow.id})!*\nAquí tienes tu entrada en PDF. ¡Disfruta!`
+    });
+  } catch (error) {
+    console.error(`[STRIPE] Error enviando PDF al comprador (${escrow.id}):`, error.message || error);
+  }
+
+  try {
+    await sendPrivateText(
+      escrow.seller,
+      `✅ *Compra ${escrow.id} pagada.*\nEl comprador ya pagó y recibió la entrada. El admin te enviará tus *${pricing.basePriceEur.toFixed(2)} €* en breve.`
+    );
+  } catch (_) {}
+
+  try {
+    await sendPrivateText(
+      ESCROW_ADMIN_PHONE,
+      [
+        `💰 *PAGO STRIPE RECIBIDO (${escrow.id})*`,
+        `✅ PDF entregado automáticamente a *${formatParty(escrow.buyer)}*`,
+        `💵 Cobrado: *${pricing.totalEur.toFixed(2)} €* (Tu 10%: *${pricing.feeEur.toFixed(2)} €*)`,
+        `📤 Enviar al vendedor (*${formatParty(escrow.seller)}*): *${pricing.basePriceEur.toFixed(2)} €*`
+      ].join("\n")
+    );
+  } catch (_) {}
+
+  console.log(`[STRIPE OK] ${escrow.id} pagada (${pricing.totalEur.toFixed(2)} €) y PDF entregado.`);
+  return true;
+}
+
+// Background Stripe verification every 15s (works even if buyer closes browser before /pago-ok)
+setInterval(async () => {
+  if (!sock || botStatus !== "ready" || !getStripeKey()) return;
+  const pending = getPendingStripeEscrows(store);
+  for (const escrow of pending) {
+    try {
+      const session = await getCheckoutSession(escrow.stripeSessionId);
+      if (session && session.payment_status === "paid") {
+        await completeEscrowByStripe(escrow, session);
+      }
+    } catch (err) {
+      console.error(`Error consultando Stripe para ${escrow.id}:`, err.message || err);
+    }
+  }
+}, 15000);
+
 async function confirmEscrowPayment(escrow, adminJid = "") {
   if (!escrow || escrow.status !== ESCROW_STATUS.WAITING_ADMIN_CONFIRM) return false;
 
@@ -1008,13 +1157,45 @@ async function handlePrivateMessage(rawMsg) {
     ? `+${targetEscrow.seller.phone}`
     : formatParty(targetEscrow.seller);
 
-  try {
-    const headerLine =
-      pdfCheck.verdict === "SOSPECHOSO"
-        ? `⚠️ Entrada PDF con alertas (${targetEscrow.id})`
-        : `✅ Entrada PDF verificada (${targetEscrow.id})`;
+  const headerLine =
+    pdfCheck.verdict === "SOSPECHOSO"
+      ? `⚠️ *Entrada asegurada con alertas (${targetEscrow.id})*`
+      : `✅ *Entrada asegurada (${targetEscrow.id})*`;
 
-    const pollTitle = `${headerLine}\n${formatPdfCheckShort(pdfCheck)}\n💳 Paga a ${sellerPhoneDisplay} y pulsa abajo:`;
+  // If escrow has a price and Stripe is configured -> create automatic Stripe Checkout link (+10% fee)
+  if (targetEscrow.pricing && getStripeKey()) {
+    try {
+      const checkout = await createEscrowCheckoutSession({
+        escrow: targetEscrow,
+        basePriceEur: targetEscrow.pricing.basePriceEur
+      });
+      targetEscrow.stripeSessionId = checkout.sessionId;
+      targetEscrow.stripeCheckoutUrl = checkout.url;
+      saveStore(store);
+
+      await sendPrivateText(
+        targetEscrow.buyer,
+        [
+          headerLine,
+          formatPdfCheckShort(pdfCheck),
+          `💳 Total a pagar: *${checkout.pricing.totalEur.toFixed(2)} €* (${checkout.pricing.basePriceEur.toFixed(2)} € + 10% comisión)`,
+          `👉 Paga aquí de forma segura:\n${checkout.url}`,
+          `_(Al pagar te enviaré el PDF automáticamente en este chat)_`
+        ].join("\n")
+      );
+      return;
+    } catch (err) {
+      console.error(`Error creando link Stripe (${targetEscrow.id}):`, err.message || err);
+      await sendPrivateText(
+        ESCROW_ADMIN_PHONE,
+        `⚠️ Error creando link de Stripe para *${targetEscrow.id}*: ${err.message || err}`
+      );
+    }
+  }
+
+  // Fallback to Bizum + button flow if Stripe is not configured
+  try {
+    const pollTitle = `${headerLine.replace(/\*/g, "")}\n${formatPdfCheckShort(pdfCheck)}\n💳 Paga a ${sellerPhoneDisplay} y pulsa abajo:`;
     const pollMsg = await sendPrivatePoll(
       targetEscrow.buyer,
       pollTitle,
@@ -1113,7 +1294,7 @@ async function handleGroupMessage(rawMsg) {
   const command = parts[0].toLowerCase();
   const args = parts.slice(1).join(" ").trim();
 
-  const supportedCommands = ["!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar"];
+  const supportedCommands = ["!help", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar"];
   if (!supportedCommands.includes(command)) return;
 
   const cooldownKey = `${groupId}:${sender.key}`;
@@ -1124,14 +1305,60 @@ async function handleGroupMessage(rawMsg) {
 
   const mentionedJids = getMentionedJids(rawMsg);
 
-  // 1. !compra @vendedor
+  // 0. !help
+  if (command === "!help") {
+    await replyPrivately(
+      rawMsg,
+      sender,
+      [
+        `🎟️ *${groupName}* — Comandos:`,
+        `• *!compra @vendedor <precio>* — Compra segura con PDF + pago Stripe`,
+        `• *!sospechosos* — Ver cuentas con alertas o reportes`,
+        `• *!reportar @user motivo* — Reportar a un posible estafador`,
+        `• *!help* — Ver esta lista`,
+        `_(Admins: !fiable / !limpiar)_`
+      ].join("\n")
+    );
+    return;
+  }
+
+  // 1. !compra @vendedor <precio>
   if (command === "!compra") {
+    const argTokens = args.split(/\s+/).filter(Boolean);
     if (!args && mentionedJids.length === 0) {
-      await replyPrivately(rawMsg, sender, "❗ Uso: `!compra @vendedor`");
+      await replyPrivately(rawMsg, sender, "❗ Uso: `!compra @vendedor <precio>`\nEjemplo: `!compra @vendedor 20`");
       return;
     }
 
-    const lookup = findParticipantInMeta(meta, args, mentionedJids);
+    // Extract agreed price from the last token (or any numeric token that isn't the mention/phone)
+    let priceEur = null;
+    let sellerQuery = "";
+    if (mentionedJids.length > 0) {
+      const nonMentionTokens = argTokens.filter((t) => !t.startsWith("@"));
+      for (const tok of nonMentionTokens) {
+        const parsed = parsePriceEur(tok);
+        if (parsed !== null) {
+          priceEur = parsed;
+          break;
+        }
+      }
+    } else if (argTokens.length >= 2) {
+      sellerQuery = argTokens[0];
+      priceEur = parsePriceEur(argTokens[argTokens.length - 1]);
+    } else {
+      sellerQuery = argTokens[0] || "";
+    }
+
+    if (priceEur === null) {
+      await replyPrivately(
+        rawMsg,
+        sender,
+        "❗ Indica el precio acordado en euros.\nEjemplo: `!compra @vendedor 20`"
+      );
+      return;
+    }
+
+    const lookup = findParticipantInMeta(meta, sellerQuery, mentionedJids);
     if (lookup.status !== "found") {
       await replyPrivately(rawMsg, sender, "❌ Usuario no encontrado en el grupo.");
       return;
@@ -1144,7 +1371,8 @@ async function handleGroupMessage(rawMsg) {
     }
 
     const sellerJid = getPrivateJid(seller);
-    console.log(`[COMPRA] comprador=${sender.key} (${getPrivateJid(sender)}) vendedor=${seller.key} (${sellerJid}) lid=${seller.lid}`);
+    const pricing = calculateCommission(priceEur, 0.1);
+    console.log(`[COMPRA] comprador=${sender.key} vendedor=${seller.key} (${sellerJid}) precio=${pricing.basePriceEur}€ total=${pricing.totalEur}€`);
     if (!sellerJid) {
       await replyPrivately(rawMsg, sender, "❌ No pude abrir privado con el vendedor.");
       return;
@@ -1154,7 +1382,8 @@ async function handleGroupMessage(rawMsg) {
       sourceGroupId: groupId,
       sourceGroupName: groupName,
       buyer: sender,
-      seller
+      seller,
+      pricing
     });
     saveStore(store);
 
@@ -1162,7 +1391,7 @@ async function handleGroupMessage(rawMsg) {
     try {
       await sendPrivateText(
         seller,
-        `🎟️ *Compra Segura ${escrow.id}*\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF, se verificará automáticamente). _(O escribe \`!cancelar\`)_`
+        `🎟️ *Compra Segura ${escrow.id}* (*${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF, se verificará automáticamente). _(O escribe \`!cancelar\`)_`
       );
       sellerNotifiedPrivately = true;
     } catch (err) {
@@ -1173,7 +1402,7 @@ async function handleGroupMessage(rawMsg) {
       await replyPrivately(
         rawMsg,
         sender,
-        `🛡️ *${escrow.id} iniciada* con *${formatParty(escrow.seller)}*.\n📩 Ya le pedí el *PDF* por privado. Te aviso aquí cuando pase la verificación.`
+        `🛡️ *${escrow.id} iniciada* con *${formatParty(escrow.seller)}*.\n💶 Precio: *${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*).\n📩 Ya le pedí el *PDF* al vendedor. Te mandaré el link de pago aquí cuando pase la verificación.`
       );
     } else {
       const botPhone = getBotPhoneDigits();
@@ -1184,7 +1413,7 @@ async function handleGroupMessage(rawMsg) {
       await sock.sendMessage(
         groupId,
         {
-          text: `🛡️ *Compra Segura ${escrow.id} abierta*\n${mentionTag}, ábreme privado y mándame el *PDF original* de la entrada.${waLink}`,
+          text: `🛡️ *Compra Segura ${escrow.id} abierta* (${pricing.basePriceEur.toFixed(2)} €)\n${mentionTag}, ábreme privado y mándame el *PDF original* de la entrada.${waLink}`,
           mentions: sellerMentionJid ? [sellerMentionJid] : []
         },
         { quoted: rawMsg }
@@ -1448,7 +1677,7 @@ async function startBot() {
       latestQrDataUrl = "";
       console.log(`${BOT_NAME} conectado con Baileys (bajo consumo RAM).`);
       console.log(`Admin Compra Segura: +${ESCROW_ADMIN_PHONE}`);
-      console.log("Comandos activos: !compra, !sospechosos, !reportar, !fiable, !limpiar");
+      console.log("Comandos activos: !help, !compra, !sospechosos, !reportar, !fiable, !limpiar");
       await configureBotProfile();
       await syncAllGroups();
     }

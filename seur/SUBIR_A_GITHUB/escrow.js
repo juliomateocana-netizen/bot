@@ -22,7 +22,7 @@ function ensureEscrowStore(store) {
   return store;
 }
 
-function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller }) {
+function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller, pricing = null }) {
   ensureEscrowStore(store);
   const num = store.nextEscrowNumber;
   store.nextEscrowNumber += 1;
@@ -34,6 +34,7 @@ function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller }) 
     sourceGroupName: sourceGroupName || "Masa Universitaria",
     status: ESCROW_STATUS.WAITING_TICKET,
     createdAt: Date.now(),
+    pricing: pricing || null,
     buyer: {
       key: buyer.key,
       phone: buyer.phone || "",
@@ -49,6 +50,8 @@ function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller }) 
       rawId: seller.rawId || ""
     },
     ticket: null,
+    stripeSessionId: null,
+    stripeCheckoutUrl: null,
     adminPollMsgId: null,
     buyerPollMsgId: null
   };
@@ -124,6 +127,19 @@ function getEscrowByBuyerPollId(store, pollMsgId) {
   return Object.values(store.escrows).find(
     (e) => e.status === ESCROW_STATUS.TICKET_RECEIVED && e.buyerPollMsgId === pollMsgId
   ) || null;
+}
+
+function getPendingStripeEscrows(store) {
+  ensureEscrowStore(store);
+  return Object.values(store.escrows).filter(
+    (e) => e.status === ESCROW_STATUS.TICKET_RECEIVED && Boolean(e.stripeSessionId)
+  );
+}
+
+function getEscrowByStripeSessionId(store, sessionId) {
+  ensureEscrowStore(store);
+  if (!sessionId) return null;
+  return Object.values(store.escrows).find((e) => e.stripeSessionId === sessionId) || null;
 }
 
 function extensionFromMime(mimetype = "") {
@@ -212,6 +228,8 @@ module.exports = {
   getPendingAdminConfirmEscrows,
   getEscrowByAdminPollId,
   getEscrowByBuyerPollId,
+  getPendingStripeEscrows,
+  getEscrowByStripeSessionId,
   saveTicketMedia,
   loadTicketBuffer,
   loadTicketMedia,
