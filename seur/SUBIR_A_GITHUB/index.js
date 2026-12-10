@@ -59,7 +59,7 @@ const ESCROW_ADMIN_PHONE = cleanPhone(process.env.ESCROW_ADMIN_PHONE || "3469431
 const BOT_NAME = (process.env.BOT_NAME || "Masa Universitaria Bot").trim();
 const BOT_LOGO_PATH = path.join(__dirname, "logo.png");
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
-const AUTH_DIR = path.join(DATA_DIR, "baileys_auth");
+const AUTH_DIR = path.join(DATA_DIR, "baileys_auth_v7");
 const PORT = Number(process.env.PORT || 3000);
 const FAKE_TICKET_BAN_THRESHOLD = 7;
 
@@ -208,18 +208,18 @@ function getCandidatePrivateJids(partyOrPhone) {
 
   if (typeof partyOrPhone === "string") {
     const digits = cleanPhone(partyOrPhone);
+    push(partyOrPhone.includes("@") ? partyOrPhone : phoneToJid(partyOrPhone));
     const cachedLid = digits && phoneToLidCache.get(digits);
     if (cachedLid) push(cachedLid);
-    push(partyOrPhone.includes("@") ? partyOrPhone : phoneToJid(partyOrPhone));
     return list;
   }
 
   const phone = partyOrPhone.phone || (partyOrPhone.lid && lidToPhoneCache.get(partyOrPhone.lid)) || "";
   const lid = partyOrPhone.lid || (phone && phoneToLidCache.get(phone)) || "";
 
-  // WhatsApp 2026 prefers @lid for LID-migrated accounts; fall back to @s.whatsapp.net
-  if (lid) push(lid);
+  // Baileys v7 natively resolves PN -> LID via signalRepository.lidMapping; try PN first, then LID
   if (phone) push(phoneToJid(phone));
+  if (lid) push(lid);
   if (partyOrPhone.rawId) push(partyOrPhone.rawId);
   if (partyOrPhone.participantJid) push(partyOrPhone.participantJid);
   return list;
@@ -232,6 +232,21 @@ function getPrivateJid(partyOrPhone) {
 
 async function sendPrivateContent(partyOrPhone, content) {
   const candidates = getCandidatePrivateJids(partyOrPhone);
+
+  // Use Baileys v7 lidMapping if available to enrich candidates
+  if (sock && sock.signalRepository && sock.signalRepository.lidMapping) {
+    const firstPn = candidates.find((j) => j.endsWith("@s.whatsapp.net"));
+    if (firstPn) {
+      try {
+        const mappedLid = await sock.signalRepository.lidMapping.getLIDForPN(firstPn);
+        if (mappedLid && !candidates.includes(mappedLid)) {
+          cacheLidPhone(mappedLid, jidUser(firstPn));
+          candidates.push(mappedLid);
+        }
+      } catch (_) {}
+    }
+  }
+
   let lastErr = null;
   for (const jid of candidates) {
     try {
