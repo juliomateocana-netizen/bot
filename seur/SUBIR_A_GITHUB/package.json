@@ -1,16 +1,18 @@
 {
   "name": "bot-whatsapp-grupo",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
-  "description": "Bot para grupos de WhatsApp con registro de invitaciones y antigüedad de miembros (sin IA)",
+  "description": "Masa Universitaria Bot (Baileys, sin IA, Compra Segura con PDF forense y anti-estafas)",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "^6.7.16",
     "dotenv": "^16.4.7",
+    "pino": "^9.6.0",
     "qrcode": "^1.5.4",
-    "qrcode-terminal": "^0.12.0",
-    "whatsapp-web.js": "^1.26.0"
+    "qrcode-terminal": "^0.12.0"
   }
 }

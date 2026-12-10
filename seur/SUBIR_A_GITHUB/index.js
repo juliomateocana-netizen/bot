@@ -3,7 +3,7 @@ require("dotenv").config();
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
-const { Client, LocalAuth, MessageMedia, Poll } = require("whatsapp-web.js");
+const pino = require("pino");
 const qrcode = require("qrcode-terminal");
 const QRCode = require("qrcode");
 const {
@@ -41,7 +41,7 @@ const {
   getEscrowByAdminPollId,
   getEscrowByBuyerPollId,
   saveTicketMedia,
-  loadTicketMedia,
+  loadTicketBuffer,
   formatParty,
   formatEscrowStatusText
 } = require("./escrow");
@@ -59,65 +59,43 @@ const ESCROW_ADMIN_PHONE = cleanPhone(process.env.ESCROW_ADMIN_PHONE || "3469431
 const BOT_NAME = (process.env.BOT_NAME || "Masa Universitaria Bot").trim();
 const BOT_LOGO_PATH = path.join(__dirname, "logo.png");
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
+const AUTH_DIR = path.join(DATA_DIR, "baileys_auth");
 const PORT = Number(process.env.PORT || 3000);
+const FAKE_TICKET_BAN_THRESHOLD = 7;
 
 const store = ensureEscrowStore(loadStore());
 const lastReplyByUser = new Map();
 const lastAutoWarnByUser = new Map();
-const banPolls = new Map(); // pollMsgId -> { groupId, groupName, target }
-const FAKE_TICKET_BAN_THRESHOLD = 7; // Alert admin when attempts > 7 (8+)
+const banPolls = new Map(); // pollId -> { groupId, groupName, target }
+const pollMessageStore = new Map(); // pollId -> WAMessage.message
 
+let sock = null;
+let baileysApi = null;
 let botStatus = "starting";
-let loadingInfo = "";
 let latestQrDataUrl = "";
+let reconnectTimer = null;
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-const client = new Client({
-  authStrategy: new LocalAuth({
-    clientId: "bot-grupo",
-    dataPath: path.join(DATA_DIR, ".wwebjs_auth")
-  }),
-  puppeteer: {
-    headless: true,
-    executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
-    args: [
-      "--no-sandbox",
-      "--disable-setuid-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-gpu",
-      "--disable-software-rasterizer",
-      "--disable-extensions",
-      "--mute-audio",
-      "--no-first-run",
-      "--disable-background-timer-throttling",
-      "--disable-backgrounding-occluded-windows",
-      "--disable-renderer-backgrounding"
-    ]
-  }
-});
-
-// Lightweight HTTP server for Render health checks (/health) and easy browser QR scan (/qr)
+// Lightweight HTTP server for Render health checks (/health) and browser QR scan (/qr)
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || "/").split("?")[0];
 
   if (urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ ok: true, status: botStatus, loading: loadingInfo, bot: BOT_NAME }));
+    res.end(JSON.stringify({ ok: true, status: botStatus, bot: BOT_NAME }));
     return;
   }
 
   if (urlPath === "/" || urlPath === "/qr") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     const refreshMeta = botStatus === "ready" ? "" : '<meta http-equiv="refresh" content="5">';
-    let bodyHtml = `<p>Iniciando WhatsApp Web... ${loadingInfo}</p>`;
+    let bodyHtml = "<p>Iniciando WhatsApp... espera unos segundos.</p>";
 
     if (botStatus === "ready") {
-      bodyHtml = '<p style="color:#4ade80;font-size:1.2rem;">✅ Bot conectado y activo.</p>';
-    } else if (botStatus === "authenticated" || botStatus === "loading") {
-      bodyHtml = `<p style="color:#60a5fa;">🔄 Conectando... ${loadingInfo || "espera un momento"}</p>`;
+      bodyHtml = '<p style="color:#4ade80;font-size:1.2rem;">✅ Bot conectado y activo (Baileys).</p>';
     } else if (latestQrDataUrl) {
       bodyHtml = `<p>Escanea este QR en WhatsApp &gt; Dispositivos vinculados:</p><img src="${latestQrDataUrl}" alt="QR WhatsApp" style="background:#fff;padding:12px;border-radius:12px;max-width:300px;" />`;
     }
@@ -136,17 +114,53 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log(`Servidor HTTP activo en puerto ${PORT} (salud: /health, QR web: /qr)`);
 });
 
-function isAllowedGroup(chat) {
-  if (!chat || !chat.isGroup) return false;
-  if (GROUP_NAME_FILTER && (chat.name || "").trim().toLowerCase() !== GROUP_NAME_FILTER) {
-    return false;
-  }
-  return true;
+function isAllowedGroupName(groupName) {
+  if (!GROUP_NAME_FILTER) return true;
+  return String(groupName || "").trim().toLowerCase() === GROUP_NAME_FILTER;
 }
 
-function extractRawUser(serializedId) {
-  if (!serializedId) return "";
-  return String(serializedId).split("@")[0];
+function jidUser(jid) {
+  if (!jid) return "";
+  return String(jid).split("@")[0].split(":")[0];
+}
+
+function isGroupJid(jid) {
+  return String(jid || "").endsWith("@g.us");
+}
+
+function isLidJid(jid) {
+  return String(jid || "").endsWith("@lid");
+}
+
+function phoneToJid(phone) {
+  const digits = cleanPhone(phone);
+  return digits ? `${digits}@s.whatsapp.net` : "";
+}
+
+function identityFromJid(jid, extra = {}) {
+  const normalized = jid ? String(jid) : "";
+  let phone = cleanPhone(extra.phone || "");
+  let lid = isLidJid(normalized) ? normalized : (extra.lid || "");
+
+  if (!phone && normalized.endsWith("@s.whatsapp.net")) {
+    phone = cleanPhone(jidUser(normalized));
+  }
+  if (!phone && extra.altJid && String(extra.altJid).endsWith("@s.whatsapp.net")) {
+    phone = cleanPhone(jidUser(extra.altJid));
+  }
+  if (!lid && extra.altJid && isLidJid(extra.altJid)) {
+    lid = String(extra.altJid);
+  }
+
+  const key = phone || lid || normalized;
+  const rawId = phone ? `${phone}@s.whatsapp.net` : normalized;
+  return {
+    key,
+    phone,
+    lid,
+    name: extra.name || "",
+    rawId
+  };
 }
 
 function formatDisplayName(identity) {
@@ -164,176 +178,193 @@ function isEscrowAdmin(identity) {
   );
 }
 
-async function getPrivateChatId(partyOrPhone) {
-  const phone = typeof partyOrPhone === "string"
-    ? cleanPhone(partyOrPhone)
-    : cleanPhone(partyOrPhone && partyOrPhone.phone);
-
-  if (phone) {
-    try {
-      const numberId = await client.getNumberId(phone);
-      if (numberId && numberId._serialized) {
-        return numberId._serialized;
-      }
-    } catch (_) {}
-    return `${phone}@c.us`;
+function getPrivateJid(partyOrPhone) {
+  if (!partyOrPhone) return "";
+  if (typeof partyOrPhone === "string") {
+    return partyOrPhone.includes("@") ? partyOrPhone : phoneToJid(partyOrPhone);
   }
-
-  if (typeof partyOrPhone === "object" && partyOrPhone && partyOrPhone.rawId) {
-    return partyOrPhone.rawId;
-  }
+  if (partyOrPhone.phone) return phoneToJid(partyOrPhone.phone);
+  if (partyOrPhone.rawId) return partyOrPhone.rawId;
+  if (partyOrPhone.lid) return partyOrPhone.lid;
   return "";
 }
 
-async function replyPrivately(message, sender, text) {
-  const userChatId = await getPrivateChatId(sender);
-  if (userChatId) {
+function unwrapMessage(message) {
+  if (!message) return null;
+  let m = message;
+  if (m.ephemeralMessage && m.ephemeralMessage.message) m = m.ephemeralMessage.message;
+  if (m.viewOnceMessage && m.viewOnceMessage.message) m = m.viewOnceMessage.message;
+  if (m.viewOnceMessageV2 && m.viewOnceMessageV2.message) m = m.viewOnceMessageV2.message;
+  if (m.documentWithCaptionMessage && m.documentWithCaptionMessage.message) {
+    m = m.documentWithCaptionMessage.message;
+  }
+  return m;
+}
+
+function getMessageText(rawMsg) {
+  const m = unwrapMessage(rawMsg && rawMsg.message);
+  if (!m) return "";
+  return (
+    m.conversation ||
+    (m.extendedTextMessage && m.extendedTextMessage.text) ||
+    (m.imageMessage && m.imageMessage.caption) ||
+    (m.videoMessage && m.videoMessage.caption) ||
+    (m.documentMessage && m.documentMessage.caption) ||
+    ""
+  ).trim();
+}
+
+function getMentionedJids(rawMsg) {
+  const m = unwrapMessage(rawMsg && rawMsg.message);
+  if (!m) return [];
+  const ctx =
+    (m.extendedTextMessage && m.extendedTextMessage.contextInfo) ||
+    (m.imageMessage && m.imageMessage.contextInfo) ||
+    (m.documentMessage && m.documentMessage.contextInfo) ||
+    null;
+  return ctx && Array.isArray(ctx.mentionedJid) ? ctx.mentionedJid : [];
+}
+
+function getMediaPart(rawMsg) {
+  const m = unwrapMessage(rawMsg && rawMsg.message);
+  if (!m) return null;
+  if (m.documentMessage) {
+    return {
+      kind: "document",
+      mimetype: m.documentMessage.mimetype || "application/octet-stream",
+      fileName: m.documentMessage.fileName || "archivo.pdf"
+    };
+  }
+  if (m.imageMessage) {
+    return {
+      kind: "image",
+      mimetype: m.imageMessage.mimetype || "image/jpeg",
+      fileName: "imagen.jpg"
+    };
+  }
+  if (m.videoMessage) {
+    return {
+      kind: "video",
+      mimetype: m.videoMessage.mimetype || "video/mp4",
+      fileName: "video.mp4"
+    };
+  }
+  return null;
+}
+
+async function sendText(jid, text, quoted = null) {
+  if (!sock || !jid) return null;
+  const opts = quoted ? { quoted } : undefined;
+  return await sock.sendMessage(jid, { text }, opts);
+}
+
+async function sendPoll(jid, name, values) {
+  if (!sock || !jid) return null;
+  const sent = await sock.sendMessage(jid, {
+    poll: {
+      name,
+      values,
+      selectableCount: 1
+    }
+  });
+  if (sent && sent.key && sent.key.id && sent.message) {
+    pollMessageStore.set(sent.key.id, sent.message);
+    if (pollMessageStore.size > 300) {
+      const oldest = pollMessageStore.keys().next().value;
+      pollMessageStore.delete(oldest);
+    }
+  }
+  return sent;
+}
+
+async function replyPrivately(rawMsg, sender, text) {
+  const userJid = getPrivateJid(sender);
+  if (userJid) {
     try {
-      await client.sendMessage(userChatId, text);
+      await sendText(userJid, text);
       try {
-        await message.react("📩");
+        await sock.sendMessage(rawMsg.key.remoteJid, {
+          react: { text: "📩", key: rawMsg.key }
+        });
       } catch (_) {}
-      return userChatId;
+      return userJid;
     } catch (error) {
       console.error("No se pudo responder por privado:", error.message || error);
     }
   }
-  await message.reply(text);
+  await sendText(rawMsg.key.remoteJid, text, rawMsg);
   return "";
 }
 
+async function fetchContactProfileInfo(jid) {
+  const info = { hasProfilePic: null, about: null, isBusiness: false };
+  if (!sock || !jid) return info;
+
+  try {
+    const picUrl = await sock.profilePictureUrl(jid, "preview");
+    info.hasProfilePic = Boolean(picUrl);
+  } catch (_) {
+    info.hasProfilePic = false;
+  }
+
+  try {
+    const statusRes = await sock.fetchStatus(jid);
+    const entry = Array.isArray(statusRes) ? statusRes[0] : statusRes;
+    if (entry && typeof entry.status === "string") {
+      info.about = entry.status;
+    }
+  } catch (_) {
+    info.about = "";
+  }
+
+  return info;
+}
+
 async function configureBotProfile() {
-  if (BOT_NAME) {
+  if (!sock || !sock.user) return;
+
+  if (BOT_NAME && typeof sock.updateProfileName === "function") {
     try {
-      const ok = await client.setDisplayName(BOT_NAME);
-      if (ok) console.log(`Nombre del bot: ${BOT_NAME}`);
+      await sock.updateProfileName(BOT_NAME);
+      console.log(`Nombre del bot: ${BOT_NAME}`);
     } catch (error) {
       console.error("Error cambiando nombre:", error.message || error);
     }
   }
 
-  if (fs.existsSync(BOT_LOGO_PATH)) {
+  if (fs.existsSync(BOT_LOGO_PATH) && typeof sock.updateProfilePicture === "function") {
     try {
-      const media = MessageMedia.fromFilePath(BOT_LOGO_PATH);
-      const ok = await client.setProfilePicture(media);
-      console.log(ok ? "Logo del bot actualizado desde logo.png." : "No se pudo cambiar la foto del bot.");
+      const myJid = baileysApi.jidNormalizedUser(sock.user.id);
+      await sock.updateProfilePicture(myJid, fs.readFileSync(BOT_LOGO_PATH));
+      console.log("Logo del bot actualizado desde logo.png.");
     } catch (error) {
-      console.error("Error cambiando foto del bot:", error.message || error);
+      console.error("No se pudo cambiar el logo automáticamente:", error.message || error);
     }
   }
 }
 
-async function resolveUserIdentity(serializedId) {
-  const idStr = typeof serializedId === "object" && serializedId !== null
-    ? serializedId._serialized || ""
-    : String(serializedId || "");
-
-  if (!idStr) {
-    return { key: "", phone: "", lid: "", name: "", rawId: "" };
-  }
-
-  let phone = "";
-  let lid = idStr.endsWith("@lid") ? idStr : "";
-  let name = "";
-
-  if (idStr.endsWith("@c.us")) {
-    phone = cleanPhone(extractRawUser(idStr));
-  }
-
-  if (typeof client.getContactLidAndPhone === "function") {
-    try {
-      const results = await client.getContactLidAndPhone([idStr]);
-      if (Array.isArray(results) && results[0]) {
-        if (results[0].pn) {
-          const pnDigits = cleanPhone(extractRawUser(results[0].pn));
-          if (pnDigits) phone = pnDigits;
-        }
-        if (results[0].lid) {
-          lid = results[0].lid;
-        }
-      }
-    } catch (_) {}
-  }
-
-  try {
-    const contact = await client.getContactById(idStr);
-    if (contact) {
-      if (!phone && contact.number) {
-        const contactDigits = cleanPhone(contact.number);
-        if (contactDigits) phone = contactDigits;
-      }
-      name = contact.pushname || contact.name || contact.shortName || "";
-    }
-  } catch (_) {}
-
-  const key = phone || lid || idStr;
-  return { key, phone, lid, name, rawId: idStr };
+function participantToIdentity(p) {
+  return identityFromJid(p.id, {
+    phone: p.phoneNumber ? jidUser(p.phoneNumber) : "",
+    altJid: p.phoneNumber || "",
+    name: p.notify || p.name || ""
+  });
 }
 
-async function fetchContactProfileInfo(rawId, phoneFallback = "") {
-  const info = { hasProfilePic: null, about: null, isBusiness: false };
-  const targetId = rawId || (phoneFallback ? `${phoneFallback}@c.us` : "");
-  if (!targetId) return info;
+async function syncGroupMetadata(meta) {
+  if (!meta || !meta.id || !isAllowedGroupName(meta.subject)) return;
 
-  try {
-    const contact = await client.getContactById(targetId);
-    if (contact) {
-      info.isBusiness = Boolean(contact.isBusiness || contact.isEnterprise);
-      try {
-        const picUrl = await contact.getProfilePicUrl();
-        info.hasProfilePic = Boolean(picUrl);
-      } catch (_) {
-        info.hasProfilePic = false;
-      }
-      try {
-        const about = await contact.getAbout();
-        info.about = typeof about === "string" ? about : "";
-      } catch (_) {
-        info.about = "";
-      }
-    }
-  } catch (_) {}
-
-  return info;
-}
-
-async function isSenderGroupAdmin(chat, senderRawId, senderIdentity) {
-  const participants = Array.isArray(chat.participants) ? chat.participants : [];
-  for (const participant of participants) {
-    if (!participant.isAdmin && !participant.isSuperAdmin) continue;
-    const pId = participant.id ? participant.id._serialized : "";
-    if (!pId) continue;
-    if (pId === senderRawId) return true;
-    const pIdentity = await resolveUserIdentity(pId);
-    if (
-      (senderIdentity.key && pIdentity.key === senderIdentity.key) ||
-      (senderIdentity.phone && pIdentity.phone === senderIdentity.phone) ||
-      (senderIdentity.lid && pIdentity.lid === senderIdentity.lid)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function syncGroupParticipants(chat) {
-  if (!isAllowedGroup(chat)) return;
-
-  const groupId = chat.id._serialized;
-  const groupName = chat.name || "";
-  const participants = Array.isArray(chat.participants) ? chat.participants : [];
+  const groupId = meta.id;
+  const groupName = meta.subject || "";
+  const participants = Array.isArray(meta.participants) ? meta.participants : [];
   const now = Date.now();
 
   ensureGroup(store, groupId, groupName);
   const activeKeys = new Set();
 
-  for (const participant of participants) {
-    const rawId = participant && participant.id ? participant.id._serialized : "";
-    if (!rawId) continue;
-
-    const identity = await resolveUserIdentity(rawId);
+  for (const p of participants) {
+    const identity = participantToIdentity(p);
     if (!identity.key) continue;
-
     upsertMember(store, groupId, groupName, identity, {
       timestamp: now,
       exactJoin: false,
@@ -357,11 +388,11 @@ async function syncGroupParticipants(chat) {
 
 async function syncAllGroups() {
   try {
-    const chats = await client.getChats();
+    const groupsMap = await sock.groupFetchAllParticipating();
     let count = 0;
-    for (const chat of chats) {
-      if (isAllowedGroup(chat)) {
-        await syncGroupParticipants(chat);
+    for (const meta of Object.values(groupsMap || {})) {
+      if (isAllowedGroupName(meta.subject)) {
+        await syncGroupMetadata(meta);
         count += 1;
       }
     }
@@ -371,52 +402,51 @@ async function syncAllGroups() {
   }
 }
 
-async function findParticipantByQuery(chat, rawQuery, mentionedIds = []) {
-  const groupId = chat.id._serialized;
-  const participants = Array.isArray(chat.participants) ? chat.participants : [];
+function isSenderAdminInMeta(meta, senderIdentity) {
+  const participants = Array.isArray(meta && meta.participants) ? meta.participants : [];
+  for (const p of participants) {
+    if (p.admin !== "admin" && p.admin !== "superadmin") continue;
+    const pId = participantToIdentity(p);
+    if (matchesUser(pId, senderIdentity)) return true;
+  }
+  return false;
+}
 
-  const resolvedParticipants = [];
-  for (const participant of participants) {
-    const rawId = participant && participant.id ? participant.id._serialized : "";
-    if (!rawId) continue;
-    const identity = await resolveUserIdentity(rawId);
+function findParticipantInMeta(meta, rawQuery, mentionedJids = []) {
+  const groupId = meta.id;
+  const groupName = meta.subject || "";
+  const participants = Array.isArray(meta.participants) ? meta.participants : [];
+
+  const resolved = participants.map((p) => {
+    const identity = participantToIdentity(p);
     if (identity.key) {
-      upsertMember(store, groupId, chat.name || "", identity, {
+      upsertMember(store, groupId, groupName, identity, {
         timestamp: Date.now(),
         exactJoin: false
       });
-      resolvedParticipants.push(identity);
     }
-  }
+    return { ...identity, participantJid: p.id };
+  });
   saveStore(store);
 
-  if (mentionedIds.length > 0) {
-    const mentionedIdentity = await resolveUserIdentity(mentionedIds[0]);
-    const match = resolvedParticipants.find(
-      (p) =>
-        p.key === mentionedIdentity.key ||
-        (mentionedIdentity.phone && p.phone === mentionedIdentity.phone) ||
-        (mentionedIdentity.lid && p.lid === mentionedIdentity.lid) ||
-        p.rawId === mentionedIds[0]
+  if (mentionedJids.length > 0) {
+    const mentioned = identityFromJid(mentionedJids[0]);
+    const match = resolved.find(
+      (p) => matchesUser(p, mentioned) || p.participantJid === mentionedJids[0]
     );
-    if (match) return { status: "found", participant: match };
-    return { status: "not_found" };
+    return match ? { status: "found", participant: match } : { status: "not_found" };
   }
 
   const queryDigits = cleanPhone(rawQuery);
-  if (!queryDigits || queryDigits.length < 5) {
-    return { status: "invalid" };
-  }
+  if (!queryDigits || queryDigits.length < 5) return { status: "invalid" };
 
-  let matches = resolvedParticipants.filter((p) => p.phone === queryDigits);
-
+  let matches = resolved.filter((p) => p.phone === queryDigits);
   if (matches.length === 0 && DEFAULT_COUNTRY_CODE && !queryDigits.startsWith(DEFAULT_COUNTRY_CODE)) {
     const withCountry = `${DEFAULT_COUNTRY_CODE}${queryDigits}`;
-    matches = resolvedParticipants.filter((p) => p.phone === withCountry);
+    matches = resolved.filter((p) => p.phone === withCountry);
   }
-
   if (matches.length === 0) {
-    matches = resolvedParticipants.filter(
+    matches = resolved.filter(
       (p) => p.phone && (p.phone.endsWith(queryDigits) || queryDigits.endsWith(p.phone))
     );
   }
@@ -464,71 +494,63 @@ function buildSuspiciousText(groupId, groupName) {
 }
 
 async function sendAdminBanAlert({ groupId, groupName, target, reasonText }) {
-  const adminChatId = await getPrivateChatId(ESCROW_ADMIN_PHONE);
-  if (!adminChatId) return;
+  const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
+  if (!adminJid) return;
 
   try {
-    await client.sendMessage(
-      adminChatId,
+    await sendText(
+      adminJid,
       `🚨 *ALERTA DE EXPULSIÓN — ${groupName}*\n👤 *${formatParty(target)}*\n📌 ${reasonText}`
     );
-    const pollMsg = await client.sendMessage(
-      adminChatId,
-      new Poll(`¿Expulsar y banear a ${formatParty(target)}?`, [
-        "🔨 Expulsar del grupo y banear",
-        "ℹ️ Ignorar"
-      ])
+    const pollMsg = await sendPoll(
+      adminJid,
+      `¿Expulsar y banear a ${formatParty(target)}?`,
+      ["🔨 Expulsar del grupo y banear", "ℹ️ Ignorar"]
     );
-    if (pollMsg && pollMsg.id && pollMsg.id._serialized) {
-      banPolls.set(pollMsg.id._serialized, { groupId, groupName, target });
+    if (pollMsg && pollMsg.key && pollMsg.key.id) {
+      banPolls.set(pollMsg.key.id, { groupId, groupName, target });
     }
   } catch (err) {
     console.error("Error enviando alerta de expulsión:", err.message || err);
   }
 }
 
-async function kickAndBlacklistUser({ groupId, target, reason, adminChatId }) {
+async function kickAndBlacklistUser({ groupId, target, reason, adminJid }) {
   addToBlacklist(store, target, reason, Date.now());
   saveStore(store);
 
   let kicked = false;
   try {
-    const chat = await client.getChatById(groupId);
-    if (chat && chat.isGroup && Array.isArray(chat.participants)) {
-      const targetIds = [];
-      for (const p of chat.participants) {
-        const pid = p && p.id ? p.id._serialized : "";
-        if (!pid) continue;
-        const pIdObj = await resolveUserIdentity(pid);
-        if (matchesUser(target, pIdObj)) {
-          targetIds.push(pid);
-        }
+    const meta = await sock.groupMetadata(groupId);
+    const targetJids = [];
+    for (const p of meta.participants || []) {
+      const pId = participantToIdentity(p);
+      if (matchesUser(target, pId)) {
+        targetJids.push(p.id);
       }
-      if (targetIds.length > 0) {
-        await chat.removeParticipants(targetIds);
-        kicked = true;
-      }
+    }
+    if (targetJids.length > 0) {
+      await sock.groupParticipantsUpdate(groupId, targetJids, "remove");
+      kicked = true;
     }
   } catch (err) {
     console.error("Error expulsando del grupo:", err.message || err);
   }
 
-  if (adminChatId) {
-    await client.sendMessage(
-      adminChatId,
+  if (adminJid) {
+    await sendText(
+      adminJid,
       kicked
         ? `🔨 *${formatParty(target)}* expulsado del grupo y añadido a la lista negra.`
-        : `⚠️ *${formatParty(target)}* añadido a la lista negra, pero no pude expulsarlo (asegúrate de que el bot sea admin del grupo).`
+        : `⚠️ *${formatParty(target)}* añadido a la lista negra, pero no pude expulsarlo (haz admin al bot).`
     );
   }
 }
 
-async function requestAdminConfirmation(escrow, buyerChatId, proofMedia = null) {
-  const adminChatId = await getPrivateChatId(ESCROW_ADMIN_PHONE);
-  if (!adminChatId) {
-    if (buyerChatId) {
-      await client.sendMessage(buyerChatId, "❌ No pude contactar con el administrador.");
-    }
+async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, proofMime = "image/jpeg") {
+  const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
+  if (!adminJid) {
+    if (buyerJid) await sendText(buyerJid, "❌ No pude contactar con el administrador.");
     return false;
   }
 
@@ -542,35 +564,33 @@ async function requestAdminConfirmation(escrow, buyerChatId, proofMedia = null) 
   }
   const summary = summaryLines.join("\n");
 
-  if (proofMedia && proofMedia.data) {
-    await client.sendMessage(adminChatId, proofMedia, { caption: summary });
+  if (proofBuffer) {
+    await sock.sendMessage(adminJid, { image: proofBuffer, mimetype: proofMime, caption: summary });
   } else {
-    await client.sendMessage(adminChatId, summary);
+    await sendText(adminJid, summary);
   }
 
-  const pollMsg = await client.sendMessage(
-    adminChatId,
-    new Poll(`¿Confirmar pago ${escrow.id}?`, [
-      "✅ SÍ, confirmar y entregar entrada",
-      "❌ NO, rechazar pago"
-    ])
+  const pollMsg = await sendPoll(
+    adminJid,
+    `¿Confirmar pago ${escrow.id}?`,
+    ["✅ SÍ, confirmar y entregar entrada", "❌ NO, rechazar pago"]
   );
 
   escrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
   escrow.buyerPollMsgId = null;
-  escrow.adminPollMsgId = pollMsg && pollMsg.id ? pollMsg.id._serialized : null;
+  escrow.adminPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
   saveStore(store);
 
-  if (buyerChatId) {
-    await client.sendMessage(
-      buyerChatId,
+  if (buyerJid) {
+    await sendText(
+      buyerJid,
       `⏳ *${escrow.id}* enviado a confirmación. En cuanto el admin confirme, te mando el PDF aquí.`
     );
   }
   return true;
 }
 
-async function cancelEscrowByParty(escrow, actorIdentity, actorChatId) {
+async function cancelEscrowByParty(escrow, actorIdentity, actorJid) {
   if (!escrow || escrow.status === ESCROW_STATUS.COMPLETED || escrow.status === ESCROW_STATUS.CANCELLED) {
     return false;
   }
@@ -581,31 +601,26 @@ async function cancelEscrowByParty(escrow, actorIdentity, actorChatId) {
   escrow.adminPollMsgId = null;
   saveStore(store);
 
-  if (actorChatId) {
-    await client.sendMessage(actorChatId, `❌ *${escrow.id}* cancelada.`);
+  if (actorJid) {
+    await sendText(actorJid, `❌ *${escrow.id}* cancelada.`);
   }
 
   const otherParty = matchesUser(escrow.buyer, actorIdentity) ? escrow.seller : escrow.buyer;
-  const otherChatId = await getPrivateChatId(otherParty);
-  if (otherChatId) {
+  const otherJid = getPrivateJid(otherParty);
+  if (otherJid) {
     try {
-      await client.sendMessage(
-        otherChatId,
-        `❌ *${escrow.id}* cancelada por *${formatDisplayName(actorIdentity)}*.`
-      );
+      await sendText(otherJid, `❌ *${escrow.id}* cancelada por *${formatDisplayName(actorIdentity)}*.`);
     } catch (_) {}
   }
   return true;
 }
 
-async function confirmEscrowPayment(escrow, adminChatId = "") {
+async function confirmEscrowPayment(escrow, adminJid = "") {
   if (!escrow || escrow.status !== ESCROW_STATUS.WAITING_ADMIN_CONFIRM) return false;
 
-  const ticketMedia = loadTicketMedia(escrow, MessageMedia);
-  if (!ticketMedia) {
-    if (adminChatId) {
-      await client.sendMessage(adminChatId, `❌ Falta el PDF de *${escrow.id}*.`);
-    }
+  const ticket = loadTicketBuffer(escrow);
+  if (!ticket) {
+    if (adminJid) await sendText(adminJid, `❌ Falta el PDF de *${escrow.id}*.`);
     return false;
   }
 
@@ -614,76 +629,77 @@ async function confirmEscrowPayment(escrow, adminChatId = "") {
   escrow.adminPollMsgId = null;
   saveStore(store);
 
-  const buyerChatId = await getPrivateChatId(escrow.buyer);
-  const sellerChatId = await getPrivateChatId(escrow.seller);
+  const buyerJid = getPrivateJid(escrow.buyer);
+  const sellerJid = getPrivateJid(escrow.seller);
 
-  if (buyerChatId) {
+  if (buyerJid) {
     try {
-      await client.sendMessage(buyerChatId, ticketMedia, {
+      await sock.sendMessage(buyerJid, {
+        document: ticket.buffer,
+        mimetype: ticket.mimetype,
+        fileName: ticket.filename,
         caption: `🎟️ *¡Pago confirmado (${escrow.id})!* Aquí tienes tu entrada en PDF.`
       });
     } catch (error) {
-      console.error("Error enviando entrada al comprador:", error.message || error);
-      if (adminChatId) {
-        await client.sendMessage(adminChatId, `⚠️ Confirmado *${escrow.id}*, pero falló el envío al comprador.`);
+      console.error("Error enviando PDF al comprador:", error.message || error);
+      if (adminJid) {
+        await sendText(adminJid, `⚠️ Confirmado *${escrow.id}*, pero falló el envío al comprador.`);
       }
       return false;
     }
   }
 
-  if (sellerChatId) {
+  if (sellerJid) {
     try {
-      await client.sendMessage(
-        sellerChatId,
-        `✅ *${escrow.id}* completada. Pago confirmado y entrada entregada.`
-      );
+      await sendText(sellerJid, `✅ *${escrow.id}* completada. Pago confirmado y entrada entregada.`);
     } catch (_) {}
   }
 
-  if (adminChatId) {
-    await client.sendMessage(adminChatId, `✅ *${escrow.id}* confirmada y entrada entregada.`);
+  if (adminJid) {
+    await sendText(adminJid, `✅ *${escrow.id}* confirmada y entrada entregada.`);
   }
   return true;
 }
 
-async function rejectEscrowPayment(escrow, adminChatId = "") {
+async function rejectEscrowPayment(escrow, adminJid = "") {
   if (!escrow || escrow.status !== ESCROW_STATUS.WAITING_ADMIN_CONFIRM) return false;
 
   escrow.status = ESCROW_STATUS.TICKET_RECEIVED;
   escrow.adminPollMsgId = null;
   saveStore(store);
 
-  const buyerChatId = await getPrivateChatId(escrow.buyer);
+  const buyerJid = getPrivateJid(escrow.buyer);
   const sellerPhoneText = escrow.seller.phone ? `+${escrow.seller.phone}` : formatParty(escrow.seller);
 
-  if (buyerChatId) {
+  if (buyerJid) {
     try {
-      await client.sendMessage(
-        buyerChatId,
+      await sendText(
+        buyerJid,
         `❌ Pago no confirmado (*${escrow.id}*). Revisa el Bizum a *${sellerPhoneText}* y pulsa el botón o escribe *!pagado*.`
       );
-      const pollMsg = await client.sendMessage(
-        buyerChatId,
-        new Poll(`💳 ${escrow.id} — ¿Ya pagaste a ${sellerPhoneText}?`, [
-          "💳 Ya he pagado (avisar al admin)",
-          "❌ Cancelar compra"
-        ])
+      const pollMsg = await sendPoll(
+        buyerJid,
+        `💳 ${escrow.id} — ¿Ya pagaste a ${sellerPhoneText}?`,
+        ["💳 Ya he pagado (avisar al admin)", "❌ Cancelar compra"]
       );
-      escrow.buyerPollMsgId = pollMsg && pollMsg.id ? pollMsg.id._serialized : null;
+      escrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
       saveStore(store);
     } catch (_) {}
   }
 
-  if (adminChatId) {
-    await client.sendMessage(adminChatId, `❌ *${escrow.id}* rechazada. Comprador avisado.`);
+  if (adminJid) {
+    await sendText(adminJid, `❌ *${escrow.id}* rechazada. Comprador avisado.`);
   }
   return true;
 }
 
-async function handlePrivateMessage(message) {
-  const senderRawId = message.from;
-  const sender = await resolveUserIdentity(senderRawId);
-  const body = (message.body || "").trim();
+async function handlePrivateMessage(rawMsg) {
+  const senderJid = rawMsg.key.remoteJid;
+  const sender = identityFromJid(senderJid, {
+    altJid: rawMsg.key.remoteJidAlt,
+    name: rawMsg.pushName || ""
+  });
+  const body = getMessageText(rawMsg);
   const tokens = body ? body.split(/\s+/) : [];
   const first = tokens[0] ? tokens[0].toLowerCase() : "";
   const maybeId = tokens[1] ? tokens[1].toUpperCase().replace(/^#/, "") : "";
@@ -693,10 +709,10 @@ async function handlePrivateMessage(message) {
     if (first === "!pendientes" || first === "pendientes") {
       const pending = getPendingAdminConfirmEscrows(store);
       if (pending.length === 0) {
-        await message.reply("✅ Sin compras pendientes.");
+        await sendText(senderJid, "✅ Sin compras pendientes.");
       } else {
         const list = pending.map((e) => `• *${e.id}*: ${formatParty(e.buyer)} ↔️ ${formatParty(e.seller)}`).join("\n");
-        await message.reply(`⏳ *Pendientes:*\n${list}\nResponde \`SI CS-X\` o \`NO CS-X\`.`);
+        await sendText(senderJid, `⏳ *Pendientes:*\n${list}\nResponde \`SI CS-X\` o \`NO CS-X\`.`);
       }
       return;
     }
@@ -711,67 +727,64 @@ async function handlePrivateMessage(message) {
         if (pending.length === 1) targetEscrow = pending[0];
         else if (pending.length > 1) {
           const list = pending.map((e) => `• *${e.id}*`).join(", ");
-          await message.reply(`⚠️ Indica cuál: ${list} (ej: \`SI ${pending[0].id}\`)`);
+          await sendText(senderJid, `⚠️ Indica cuál: ${list} (ej: \`SI ${pending[0].id}\`)`);
           return;
         }
       }
 
       if (!targetEscrow || targetEscrow.status !== ESCROW_STATUS.WAITING_ADMIN_CONFIRM) {
-        await message.reply("❗ No hay compra esperando confirmación.");
+        await sendText(senderJid, "❗ No hay compra esperando confirmación.");
         return;
       }
 
-      if (isApprove) await confirmEscrowPayment(targetEscrow, senderRawId);
-      else await rejectEscrowPayment(targetEscrow, senderRawId);
+      if (isApprove) await confirmEscrowPayment(targetEscrow, senderJid);
+      else await rejectEscrowPayment(targetEscrow, senderJid);
       return;
     }
   }
 
-  // 2) !estado in private
+  // 2) !estado
   if (first === "!estado") {
     const active = getActiveEscrowsForUser(store, sender);
-    await message.reply(
+    await sendText(
+      senderJid,
       active.length === 0 ? "ℹ️ Sin compras activas." : active.map(formatEscrowStatusText).join("\n\n")
     );
     return;
   }
 
-  // 3) !cancelar in private
+  // 3) !cancelar
   if (first === "!cancelar") {
     let targetEscrow = maybeId ? getEscrowById(store, maybeId) : null;
     if (!targetEscrow) {
       const active = getActiveEscrowsForUser(store, sender);
       if (active.length === 1) targetEscrow = active[0];
       else if (active.length > 1) {
-        await message.reply(`⚠️ Indica cuál: \`!cancelar ${active[0].id}\``);
+        await sendText(senderJid, `⚠️ Indica cuál: \`!cancelar ${active[0].id}\``);
         return;
       }
     }
-
     if (!targetEscrow) {
-      await message.reply("❗ Sin compras activas para cancelar.");
+      await sendText(senderJid, "❗ Sin compras activas para cancelar.");
       return;
     }
-
     const canCancel =
       matchesUser(targetEscrow.buyer, sender) ||
       matchesUser(targetEscrow.seller, sender) ||
       isEscrowAdmin(sender);
-
     if (!canCancel) {
-      await message.reply("🔒 Sin permiso.");
+      await sendText(senderJid, "🔒 Sin permiso.");
       return;
     }
-
-    await cancelEscrowByParty(targetEscrow, sender, senderRawId);
+    await cancelEscrowByParty(targetEscrow, sender, senderJid);
     return;
   }
 
-  // 4) Buyer !pagado in private (with optional screenshot)
+  // 4) Buyer !pagado
   if (first === "!pagado" || first === "pagado") {
     const buyerPending = getPendingPaymentEscrowsForBuyer(store, sender);
     if (buyerPending.length === 0) {
-      await message.reply("ℹ️ No tienes ninguna compra lista para pagar.");
+      await sendText(senderJid, "ℹ️ No tienes ninguna compra lista para pagar.");
       return;
     }
 
@@ -780,18 +793,21 @@ async function handlePrivateMessage(message) {
       : buyerPending[0];
 
     if (!targetEscrow) {
-      await message.reply("❗ Código de compra no encontrado.");
+      await sendText(senderJid, "❗ Código de compra no encontrado.");
       return;
     }
 
-    let proofMedia = null;
-    if (message.hasMedia) {
+    let proofBuffer = null;
+    let proofMime = "image/jpeg";
+    const mediaPart = getMediaPart(rawMsg);
+    if (mediaPart && mediaPart.kind === "image") {
       try {
-        proofMedia = await message.downloadMedia();
+        proofBuffer = await baileysApi.downloadMediaMessage(rawMsg, "buffer", {});
+        proofMime = mediaPart.mimetype;
       } catch (_) {}
     }
 
-    await requestAdminConfirmation(targetEscrow, senderRawId, proofMedia);
+    await requestAdminConfirmation(targetEscrow, senderJid, proofBuffer, proofMime);
     return;
   }
 
@@ -799,8 +815,9 @@ async function handlePrivateMessage(message) {
   const pendingEscrows = getPendingTicketEscrowsForSeller(store, sender);
   if (pendingEscrows.length === 0) return;
 
-  if (!message.hasMedia) {
-    await message.reply(`📄 Adjunta la entrada en formato *PDF* (${pendingEscrows[0].id}). No se aceptan fotos ni capturas.`);
+  const mediaPart = getMediaPart(rawMsg);
+  if (!mediaPart) {
+    await sendText(senderJid, `📄 Adjunta la entrada en formato *PDF* (${pendingEscrows[0].id}).`);
     return;
   }
 
@@ -813,23 +830,24 @@ async function handlePrivateMessage(message) {
     }
   }
 
-  const media = await message.downloadMedia();
-  if (!media || !media.data) {
-    await message.reply("❌ Error descargando el archivo. Envíalo de nuevo.");
+  let pdfBuffer = null;
+  try {
+    pdfBuffer = await baileysApi.downloadMediaMessage(rawMsg, "buffer", {});
+  } catch (err) {
+    console.error("Error descargando archivo:", err.message || err);
+    await sendText(senderJid, "❌ Error descargando el archivo. Envíalo de nuevo.");
     return;
   }
 
-  // Strict PDF validation (MIME + %PDF- magic bytes) + forensic check
-  const mimeLower = String(media.mimetype || "").split(";")[0].trim().toLowerCase();
-  const pdfBuffer = Buffer.from(media.data, "base64");
-  const hasPdfHeader = pdfBuffer.subarray(0, 5).toString("latin1") === "%PDF-";
+  const mimeLower = String(mediaPart.mimetype || "").split(";")[0].trim().toLowerCase();
+  const hasPdfHeader = Buffer.isBuffer(pdfBuffer) && pdfBuffer.subarray(0, 5).toString("latin1") === "%PDF-";
   const pdfCheck = (mimeLower === "application/pdf" && hasPdfHeader)
     ? analyzeTicketPdf(pdfBuffer)
     : { isValidPdf: false, verdict: "RECHAZADO", emoji: "🔴", riskScore: 100, redFlags: ["Archivo no es PDF"], warnings: [] };
 
   // Invalid / forged PDF -> reply ONLY "Entrada falsa", log small auto-report, alert admin if > 7 attempts
   if (!pdfCheck.isValidPdf || pdfCheck.verdict === "RECHAZADO") {
-    await message.reply("❌ Entrada falsa.");
+    await sendText(senderJid, "❌ Entrada falsa.");
 
     const attempts = recordFakeTicketAttempt(
       store,
@@ -851,50 +869,53 @@ async function handlePrivateMessage(message) {
     return;
   }
 
-  saveTicketMedia(targetEscrow, media);
+  saveTicketMedia(targetEscrow, {
+    mimetype: "application/pdf",
+    data: pdfBuffer.toString("base64"),
+    filename: mediaPart.fileName || `entrada_${targetEscrow.id}.pdf`
+  });
   targetEscrow.pdfCheck = pdfCheck;
   targetEscrow.status = ESCROW_STATUS.TICKET_RECEIVED;
   saveStore(store);
 
   if (pdfCheck.verdict === "SOSPECHOSO") {
-    await message.reply(
+    await sendText(
+      senderJid,
       `⚠️ PDF guardado (*${targetEscrow.id}*), pero con alertas:\n${formatPdfCheckShort(pdfCheck)}\nSe ha avisado al comprador y al admin.`
     );
   } else {
-    await message.reply(
+    await sendText(
+      senderJid,
       `✅ *PDF verificado y guardado (${targetEscrow.id})*\n${formatPdfCheckShort(pdfCheck)}\nYa avisé al comprador para que pague.`
     );
   }
 
-  // Notify buyer privately with PDF check status + seller phone + payment button
-  const buyerChatId = await getPrivateChatId(targetEscrow.buyer);
+  const buyerJid = getPrivateJid(targetEscrow.buyer);
   const sellerPhoneDisplay = targetEscrow.seller.phone
     ? `+${targetEscrow.seller.phone}`
     : formatParty(targetEscrow.seller);
 
-  if (buyerChatId) {
+  if (buyerJid) {
     try {
       const headerLine =
         pdfCheck.verdict === "SOSPECHOSO"
           ? `⚠️ *Entrada PDF con alertas (${targetEscrow.id})*`
           : `✅ *Entrada PDF verificada (${targetEscrow.id})*`;
 
-      await client.sendMessage(
-        buyerChatId,
+      await sendText(
+        buyerJid,
         [
           headerLine,
           formatPdfCheckShort(pdfCheck),
           `💳 Haz el Bizum/transferencia a *${sellerPhoneDisplay}* y pulsa el botón:`
         ].join("\n")
       );
-      const pollMsg = await client.sendMessage(
-        buyerChatId,
-        new Poll(`💳 ${targetEscrow.id} — ¿Ya pagaste a ${sellerPhoneDisplay}?`, [
-          "💳 Ya he pagado (avisar al admin)",
-          "❌ Cancelar compra"
-        ])
+      const pollMsg = await sendPoll(
+        buyerJid,
+        `💳 ${targetEscrow.id} — ¿Ya pagaste a ${sellerPhoneDisplay}?`,
+        ["💳 Ya he pagado (avisar al admin)", "❌ Cancelar compra"]
       );
-      targetEscrow.buyerPollMsgId = pollMsg && pollMsg.id ? pollMsg.id._serialized : null;
+      targetEscrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
       saveStore(store);
     } catch (error) {
       console.error("Error avisando al comprador:", error.message || error);
@@ -902,480 +923,512 @@ async function handlePrivateMessage(message) {
   }
 }
 
-client.on("loading_screen", (percent, message) => {
-  botStatus = "loading";
-  loadingInfo = `${percent}% (${message || "cargando"})`;
-  console.log(`Cargando WhatsApp: ${percent}% - ${message}`);
-});
-
-client.on("qr", async (qr) => {
-  botStatus = "qr";
-  loadingInfo = "";
+async function handleGroupMessage(rawMsg) {
+  const groupId = rawMsg.key.remoteJid;
+  let meta;
   try {
-    latestQrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
-  } catch (_) {}
-  console.log("\nEscanea este QR desde WhatsApp > Dispositivos vinculados (o abre /qr en tu navegador):\n");
-  qrcode.generate(qr, { small: true });
-});
-
-client.on("authenticated", () => {
-  botStatus = "authenticated";
-  latestQrDataUrl = "";
-  console.log("WhatsApp autenticado.");
-});
-
-client.on("ready", async () => {
-  botStatus = "ready";
-  latestQrDataUrl = "";
-  console.log(`${BOT_NAME} conectado (sin IA).`);
-  console.log(`Admin Compra Segura: +${ESCROW_ADMIN_PHONE}`);
-  console.log("Comandos activos: !compra, !sospechosos, !reportar, !fiable, !limpiar");
-  await configureBotProfile();
-  await syncAllGroups();
-});
-
-client.on("auth_failure", (message) => {
-  botStatus = "auth_failure";
-  console.error("Error de autenticación:", message);
-});
-client.on("disconnected", (reason) => {
-  botStatus = "disconnected";
-  console.log("WhatsApp desconectado:", reason);
-});
-
-client.on("vote_update", async (vote) => {
-  try {
-    if (!vote || !Array.isArray(vote.selectedOptions) || vote.selectedOptions.length === 0) return;
-
-    const pollMsgId =
-      (vote.parentMsgKey && vote.parentMsgKey._serialized) ||
-      (vote.parentMessage && vote.parentMessage.id && vote.parentMessage.id._serialized) ||
-      "";
-    if (!pollMsgId) return;
-
-    const chosen = vote.selectedOptions[0];
-
-    // A) Admin ban/kick Poll (>7 fake tickets or suspected alt)
-    if (banPolls.has(pollMsgId)) {
-      const voterIdentity = await resolveUserIdentity(vote.voter);
-      if (!isEscrowAdmin(voterIdentity)) return;
-
-      const ctx = banPolls.get(pollMsgId);
-      banPolls.delete(pollMsgId);
-      const adminChatId = await getPrivateChatId(ESCROW_ADMIN_PHONE);
-
-      if (chosen.localId === 0) {
-        await kickAndBlacklistUser({
-          groupId: ctx.groupId,
-          target: ctx.target,
-          reason: "Expulsado por falsificación reiterada de entradas",
-          adminChatId
-        });
-      } else if (chosen.localId === 1 && adminChatId) {
-        await client.sendMessage(adminChatId, `ℹ️ Expulsión ignorada para *${formatParty(ctx.target)}*.`);
-      }
-      return;
-    }
-
-    // B) Admin payment confirmation Poll
-    const adminEscrow = getEscrowByAdminPollId(store, pollMsgId);
-    if (adminEscrow) {
-      const voterIdentity = await resolveUserIdentity(vote.voter);
-      if (!isEscrowAdmin(voterIdentity)) return;
-
-      const adminChatId = await getPrivateChatId(ESCROW_ADMIN_PHONE);
-      if (chosen.localId === 0) await confirmEscrowPayment(adminEscrow, adminChatId);
-      else if (chosen.localId === 1) await rejectEscrowPayment(adminEscrow, adminChatId);
-      return;
-    }
-
-    // B) Buyer "Ya he pagado / Cancelar" Poll
-    const buyerEscrow = getEscrowByBuyerPollId(store, pollMsgId);
-    if (buyerEscrow) {
-      const voterIdentity = await resolveUserIdentity(vote.voter);
-      if (!matchesUser(buyerEscrow.buyer, voterIdentity)) return;
-
-      const buyerChatId = await getPrivateChatId(buyerEscrow.buyer);
-      if (chosen.localId === 0) {
-        await requestAdminConfirmation(buyerEscrow, buyerChatId, null);
-      } else if (chosen.localId === 1) {
-        await cancelEscrowByParty(buyerEscrow, voterIdentity, buyerChatId);
-      }
-    }
-  } catch (error) {
-    console.error("Error procesando botón:", error.message || error);
+    meta = await sock.groupMetadata(groupId);
+  } catch (_) {
+    return;
   }
-});
 
-client.on("group_join", async (notification) => {
-  try {
-    const chat = await notification.getChat();
-    if (!isAllowedGroup(chat)) return;
+  const groupName = meta.subject || "Masa Universitaria";
+  if (!isAllowedGroupName(groupName)) return;
 
-    const groupId = chat.id._serialized;
-    const groupName = chat.name || "";
-    const eventTs = notification.timestamp ? notification.timestamp * 1000 : Date.now();
-    const joinType = notification.type || "add";
+  const body = getMessageText(rawMsg);
+  if (!body) return;
 
-    const inviterIdentity = notification.author
-      ? await resolveUserIdentity(notification.author)
-      : null;
+  const participantJid = rawMsg.key.participant || "";
+  const participantMeta = (meta.participants || []).find((p) => p.id === participantJid);
+  const sender = identityFromJid(participantJid, {
+    phone: participantMeta && participantMeta.phoneNumber ? jidUser(participantMeta.phoneNumber) : "",
+    altJid: rawMsg.key.participantAlt || (participantMeta && participantMeta.phoneNumber) || "",
+    name: rawMsg.pushName || ""
+  });
 
-    const recipients = Array.isArray(notification.recipientIds) ? notification.recipientIds : [];
+  const senderRecord = recordMessageActivity(store, groupId, groupName, sender, Date.now());
+  saveStore(store);
 
-    for (const recipientId of recipients) {
-      const memberIdentity = await resolveUserIdentity(recipientId);
-      if (!memberIdentity.key) continue;
+  // Auto anti-scam alert on suspicious ticket sales
+  if (!body.startsWith("!")) {
+    if (!AUTO_ANTI_SCAM || !senderRecord || senderRecord.verified) return;
 
-      // Auto-kick blacklisted users if they try to rejoin
-      const bannedEntry = isBlacklisted(store, memberIdentity);
-      if (bannedEntry) {
-        try {
-          await chat.removeParticipants([recipientId]);
-          const adminChatId = await getPrivateChatId(ESCROW_ADMIN_PHONE);
-          if (adminChatId) {
-            await client.sendMessage(
-              adminChatId,
-              `🔨 *Auto-expulsión:* ${formatDisplayName(memberIdentity)} (en lista negra) intentó volver a entrar a *${groupName}* y fue expulsado.`
-            );
-          }
-        } catch (err) {
-          console.error("No se pudo auto-expulsar usuario en lista negra:", err.message || err);
-        }
-        continue;
-      }
+    const msgCheck = detectSuspiciousMessage(body);
+    if (!msgCheck.isSelling && !msgCheck.hasScamKeywords && !msgCheck.hasSuspiciousLink) return;
 
-      // Check for possible multi-account matching a banned user's name
-      const possibleAlt = findPossibleAltOfBlacklisted(store, memberIdentity);
-      if (possibleAlt) {
-        await sendAdminBanAlert({
-          groupId,
-          groupName,
-          target: memberIdentity,
-          reasonText: `Posible multicuenta de usuario baneado (*${possibleAlt.name}*, +${possibleAlt.phone}).`
-        });
-      }
+    const warnKey = `${groupId}:${sender.key}`;
+    const lastWarn = lastAutoWarnByUser.get(warnKey) || 0;
+    if (Date.now() - lastWarn < AUTO_WARN_COOLDOWN_MS) return;
 
-      const addedByOther =
-        inviterIdentity &&
-        inviterIdentity.key &&
-        inviterIdentity.key !== memberIdentity.key;
+    const contactInfo = await fetchContactProfileInfo(sender.rawId);
+    const analysis = analyzeMember({
+      memberRecord: senderRecord,
+      participant: sender,
+      contactInfo,
+      defaultCountryCode: DEFAULT_COUNTRY_CODE
+    });
 
-      const memberRecord = upsertMember(store, groupId, groupName, memberIdentity, {
-        timestamp: eventTs,
-        exactJoin: true,
-        joinType,
-        invitedBy: addedByOther ? inviterIdentity.key : ""
-      });
+    const shouldWarn =
+      analysis.level === "CRÍTICO" ||
+      analysis.level === "ALTO" ||
+      msgCheck.hasScamKeywords ||
+      msgCheck.hasSuspiciousLink ||
+      (msgCheck.isSelling && analysis.isFreshAccountSuspect);
 
-      if (addedByOther) {
-        recordInvite(store, groupId, groupName, inviterIdentity, memberIdentity.key, eventTs);
-      }
-
-      if (AUTO_ANTI_SCAM && memberRecord) {
-        const displayName = formatDisplayName(memberIdentity);
-
-        if (memberRecord.reports && memberRecord.reports.length > 0) {
-          await chat.sendMessage(
-            `🚨 *Alerta:* ${displayName} volvió a entrar y tiene *${memberRecord.reports.length} reporte(s)*.`
-          );
-        } else {
-          const contactInfo = await fetchContactProfileInfo(memberIdentity.rawId, memberIdentity.phone);
-          const isForeign =
-            DEFAULT_COUNTRY_CODE &&
-            memberIdentity.phone &&
-            !memberIdentity.phone.startsWith(DEFAULT_COUNTRY_CODE);
-
-          if (isForeign && contactInfo.hasProfilePic === false) {
-            await chat.sendMessage(
-              `⚠️ *Cuenta sospechosa:* ${displayName} (prefijo extranjero y sin foto).`
-            );
-          }
-        }
-      }
-    }
-
-    saveStore(store);
-  } catch (error) {
-    console.error("Error en group_join:", error.message || error);
-  }
-});
-
-client.on("group_leave", async (notification) => {
-  try {
-    const chat = await notification.getChat();
-    if (!isAllowedGroup(chat)) return;
-
-    const groupId = chat.id._serialized;
-    const eventTs = notification.timestamp ? notification.timestamp * 1000 : Date.now();
-    const recipients = Array.isArray(notification.recipientIds) ? notification.recipientIds : [];
-
-    for (const recipientId of recipients) {
-      const identity = await resolveUserIdentity(recipientId);
-      if (identity.key) {
-        markMemberLeft(store, groupId, identity.key, eventTs);
-      }
-    }
-
-    saveStore(store);
-  } catch (error) {
-    console.error("Error en group_leave:", error.message || error);
-  }
-});
-
-client.on("message", async (message) => {
-  try {
-    if (message.fromMe) return;
-
-    const chat = await message.getChat();
-
-    if (!chat.isGroup) {
-      await handlePrivateMessage(message);
-      return;
-    }
-
-    if (!isAllowedGroup(chat)) return;
-
-    const groupId = chat.id._serialized;
-    const groupName = chat.name || "Masa Universitaria";
-    const body = (message.body || "").trim();
-    if (!body) return;
-
-    const senderRawId = message.author || message.from;
-    const sender = await resolveUserIdentity(senderRawId);
-
-    const senderRecord = recordMessageActivity(store, groupId, groupName, sender, Date.now());
-    saveStore(store);
-
-    // Auto anti-scam alert on suspicious ticket sales
-    if (!body.startsWith("!")) {
-      if (!AUTO_ANTI_SCAM || !senderRecord || senderRecord.verified) return;
-
-      const msgCheck = detectSuspiciousMessage(body);
-      if (!msgCheck.isSelling && !msgCheck.hasScamKeywords && !msgCheck.hasSuspiciousLink) return;
-
-      const warnKey = `${groupId}:${sender.key}`;
-      const lastWarn = lastAutoWarnByUser.get(warnKey) || 0;
-      if (Date.now() - lastWarn < AUTO_WARN_COOLDOWN_MS) return;
-
-      const contactInfo = await fetchContactProfileInfo(sender.rawId, sender.phone);
-      const analysis = analyzeMember({
-        memberRecord: senderRecord,
-        participant: sender,
-        contactInfo,
-        defaultCountryCode: DEFAULT_COUNTRY_CODE
-      });
-
-      const shouldWarn =
-        analysis.level === "CRÍTICO" ||
-        analysis.level === "ALTO" ||
-        msgCheck.hasScamKeywords ||
-        msgCheck.hasSuspiciousLink ||
-        (msgCheck.isSelling && analysis.isFreshAccountSuspect);
-
-      if (shouldWarn) {
-        lastAutoWarnByUser.set(warnKey, Date.now());
-        senderRecord.scamWarnings = (senderRecord.scamWarnings || 0) + 1;
-        saveStore(store);
-
-        const reasons = [...msgCheck.matchedReasons, ...analysis.flags].slice(0, 3).join(" · ");
-        await message.reply(
-          `⚠️ *Ojo (${analysis.emoji} Riesgo ${analysis.level}):* ${reasons}\nUsa \`!compra @user\` para comprar con verificación PDF.`
-        );
-      }
-      return;
-    }
-
-    const parts = body.split(/\s+/);
-    const command = parts[0].toLowerCase();
-    const args = parts.slice(1).join(" ").trim();
-
-    const supportedCommands = [
-      "!compra",
-      "!sospechosos",
-      "!reportar",
-      "!fiable",
-      "!limpiar"
-    ];
-
-    if (!supportedCommands.includes(command)) return;
-
-    const cooldownKey = `${groupId}:${senderRawId}`;
-    const now = Date.now();
-    const previous = lastReplyByUser.get(cooldownKey) || 0;
-    if (now - previous < COOLDOWN_MS) return;
-    lastReplyByUser.set(cooldownKey, now);
-
-    // 1. !compra @vendedor
-    if (command === "!compra") {
-      const mentionedIds = Array.isArray(message.mentionedIds) ? message.mentionedIds : [];
-      if (!args && mentionedIds.length === 0) {
-        await replyPrivately(message, sender, "❗ Uso: `!compra @vendedor`");
-        return;
-      }
-
-      const lookup = await findParticipantByQuery(chat, args, mentionedIds);
-      if (lookup.status !== "found") {
-        await replyPrivately(message, sender, "❌ Usuario no encontrado en el grupo.");
-        return;
-      }
-
-      const seller = lookup.participant;
-      if (seller.key === sender.key) {
-        await replyPrivately(message, sender, "❗ No puedes comprarte a ti mismo.");
-        return;
-      }
-
-      const sellerChatId = await getPrivateChatId(seller);
-      if (!sellerChatId) {
-        await replyPrivately(message, sender, "❌ No pude abrir privado con el vendedor.");
-        return;
-      }
-
-      const escrow = createEscrow(store, {
-        sourceGroupId: groupId,
-        sourceGroupName: groupName,
-        buyer: sender,
-        seller
-      });
+    if (shouldWarn) {
+      lastAutoWarnByUser.set(warnKey, Date.now());
+      senderRecord.scamWarnings = (senderRecord.scamWarnings || 0) + 1;
       saveStore(store);
 
+      const reasons = [...msgCheck.matchedReasons, ...analysis.flags].slice(0, 3).join(" · ");
+      await sendText(
+        groupId,
+        `⚠️ *Ojo (${analysis.emoji} Riesgo ${analysis.level}):* ${reasons}\nUsa \`!compra @user\` para comprar con verificación PDF.`,
+        rawMsg
+      );
+    }
+    return;
+  }
+
+  const parts = body.split(/\s+/);
+  const command = parts[0].toLowerCase();
+  const args = parts.slice(1).join(" ").trim();
+
+  const supportedCommands = ["!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar"];
+  if (!supportedCommands.includes(command)) return;
+
+  const cooldownKey = `${groupId}:${sender.key}`;
+  const now = Date.now();
+  const previous = lastReplyByUser.get(cooldownKey) || 0;
+  if (now - previous < COOLDOWN_MS) return;
+  lastReplyByUser.set(cooldownKey, now);
+
+  const mentionedJids = getMentionedJids(rawMsg);
+
+  // 1. !compra @vendedor
+  if (command === "!compra") {
+    if (!args && mentionedJids.length === 0) {
+      await replyPrivately(rawMsg, sender, "❗ Uso: `!compra @vendedor`");
+      return;
+    }
+
+    const lookup = findParticipantInMeta(meta, args, mentionedJids);
+    if (lookup.status !== "found") {
+      await replyPrivately(rawMsg, sender, "❌ Usuario no encontrado en el grupo.");
+      return;
+    }
+
+    const seller = lookup.participant;
+    if (matchesUser(seller, sender)) {
+      await replyPrivately(rawMsg, sender, "❗ No puedes comprarte a ti mismo.");
+      return;
+    }
+
+    const sellerJid = getPrivateJid(seller);
+    if (!sellerJid) {
+      await replyPrivately(rawMsg, sender, "❌ No pude abrir privado con el vendedor.");
+      return;
+    }
+
+    const escrow = createEscrow(store, {
+      sourceGroupId: groupId,
+      sourceGroupName: groupName,
+      buyer: sender,
+      seller
+    });
+    saveStore(store);
+
+    try {
+      await sendText(
+        sellerJid,
+        `🎟️ *Compra Segura ${escrow.id}*\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF, se verificará automáticamente). _(O escribe \`!cancelar\`)_`
+      );
+    } catch (err) {
+      console.error("Error enviando privado al vendedor:", err.message || err);
+      escrow.status = ESCROW_STATUS.CANCELLED;
+      saveStore(store);
+      await replyPrivately(rawMsg, sender, "❌ No pude escribir al vendedor. Pídele que me hable primero.");
+      return;
+    }
+
+    await replyPrivately(
+      rawMsg,
+      sender,
+      `🛡️ *${escrow.id} iniciada* con *${formatParty(escrow.seller)}*.\n📩 Ya le pedí el *PDF* por privado. Te aviso aquí cuando pase la verificación.`
+    );
+    return;
+  }
+
+  // 2. !sospechosos
+  if (command === "!sospechosos") {
+    await replyPrivately(rawMsg, sender, buildSuspiciousText(groupId, groupName));
+    return;
+  }
+
+  // 3. !reportar
+  if (command === "!reportar") {
+    if (!args && mentionedJids.length === 0) {
+      await replyPrivately(rawMsg, sender, "❗ Uso: `!reportar @user motivo`");
+      return;
+    }
+
+    const argTokens = args.split(/\s+/).filter(Boolean);
+    const targetQuery = mentionedJids.length > 0 ? "" : (argTokens[0] || "");
+    const reasonTokens = mentionedJids.length > 0
+      ? argTokens.filter((t) => !t.startsWith("@"))
+      : argTokens.slice(1);
+    const reason = reasonTokens.join(" ").trim() || "Posible estafa";
+
+    const lookup = findParticipantInMeta(meta, targetQuery, mentionedJids);
+    if (lookup.status !== "found") {
+      await replyPrivately(rawMsg, sender, "❌ Usuario no encontrado.");
+      return;
+    }
+
+    const { participant } = lookup;
+    if (matchesUser(participant, sender)) {
+      await replyPrivately(rawMsg, sender, "❗ No puedes reportarte a ti mismo.");
+      return;
+    }
+
+    const result = addReport(store, groupId, groupName, participant, sender.key, reason, Date.now());
+    saveStore(store);
+
+    await replyPrivately(
+      rawMsg,
+      sender,
+      `🚨 Reporte guardado contra *${formatDisplayName(participant)}* (${result.total} en total).`
+    );
+    return;
+  }
+
+  // 4. !fiable (Admin)
+  if (command === "!fiable") {
+    if (!isSenderAdminInMeta(meta, sender)) {
+      await replyPrivately(rawMsg, sender, "🔒 Solo admins.");
+      return;
+    }
+
+    const tokens = args.split(/\s+/).filter(Boolean);
+    const removeMode = tokens[0] && tokens[0].toLowerCase() === "quitar";
+    const targetQuery = removeMode ? (tokens[1] || "") : (tokens[0] || "");
+
+    if (!targetQuery && mentionedJids.length === 0) {
+      await replyPrivately(rawMsg, sender, "❗ Uso: `!fiable @user` o `!fiable quitar @user`");
+      return;
+    }
+
+    const lookup = findParticipantInMeta(meta, targetQuery, mentionedJids);
+    if (lookup.status !== "found") {
+      await replyPrivately(rawMsg, sender, "❌ Usuario no encontrado.");
+      return;
+    }
+
+    const { participant } = lookup;
+    setMemberVerified(store, groupId, groupName, participant, !removeMode, sender.key, Date.now());
+    saveStore(store);
+
+    await replyPrivately(
+      rawMsg,
+      sender,
+      removeMode
+        ? `ℹ️ Verificación quitada a *${formatDisplayName(participant)}*.`
+        : `✅ *${formatDisplayName(participant)}* verificado como fiable.`
+    );
+    return;
+  }
+
+  // 5. !limpiar (Admin)
+  if (command === "!limpiar") {
+    if (!isSenderAdminInMeta(meta, sender)) {
+      await replyPrivately(rawMsg, sender, "🔒 Solo admins.");
+      return;
+    }
+
+    if (!args && mentionedJids.length === 0) {
+      await replyPrivately(rawMsg, sender, "❗ Uso: `!limpiar @user`");
+      return;
+    }
+
+    const lookup = findParticipantInMeta(meta, args, mentionedJids);
+    if (lookup.status !== "found") {
+      await replyPrivately(rawMsg, sender, "❌ Usuario no encontrado.");
+      return;
+    }
+
+    const { participant } = lookup;
+    const cleared = clearReports(store, groupId, participant.key, participant.lid);
+    saveStore(store);
+
+    await replyPrivately(
+      rawMsg,
+      sender,
+      `🧹 Borrados *${cleared}* reporte(s) de *${formatDisplayName(participant)}*.`
+    );
+  }
+}
+
+async function handlePollUpdate(key, pollUpdates) {
+  const pollId = key && key.id;
+  if (!pollId || !Array.isArray(pollUpdates) || pollUpdates.length === 0) return;
+
+  const pollCreation = pollMessageStore.get(pollId);
+  if (!pollCreation) return;
+
+  const votes = baileysApi.getAggregateVotesInPollMessage({
+    message: pollCreation,
+    pollUpdates
+  });
+
+  const selectedIndex = votes.findIndex((v) => Array.isArray(v.voters) && v.voters.length > 0);
+  if (selectedIndex === -1) return;
+
+  const voterJid = votes[selectedIndex].voters[0];
+  const voterIdentity = identityFromJid(voterJid);
+
+  // A) Admin ban/kick Poll
+  if (banPolls.has(pollId)) {
+    if (!isEscrowAdmin(voterIdentity)) return;
+    const ctx = banPolls.get(pollId);
+    banPolls.delete(pollId);
+    const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
+
+    if (selectedIndex === 0) {
+      await kickAndBlacklistUser({
+        groupId: ctx.groupId,
+        target: ctx.target,
+        reason: "Expulsado por falsificación reiterada de entradas",
+        adminJid
+      });
+    } else if (selectedIndex === 1 && adminJid) {
+      await sendText(adminJid, `ℹ️ Expulsión ignorada para *${formatParty(ctx.target)}*.`);
+    }
+    return;
+  }
+
+  // B) Admin payment confirmation Poll
+  const adminEscrow = getEscrowByAdminPollId(store, pollId);
+  if (adminEscrow) {
+    if (!isEscrowAdmin(voterIdentity)) return;
+    const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
+    if (selectedIndex === 0) await confirmEscrowPayment(adminEscrow, adminJid);
+    else if (selectedIndex === 1) await rejectEscrowPayment(adminEscrow, adminJid);
+    return;
+  }
+
+  // C) Buyer "Ya he pagado / Cancelar" Poll
+  const buyerEscrow = getEscrowByBuyerPollId(store, pollId);
+  if (buyerEscrow) {
+    if (!matchesUser(buyerEscrow.buyer, voterIdentity)) return;
+    const buyerJid = getPrivateJid(buyerEscrow.buyer);
+    if (selectedIndex === 0) {
+      await requestAdminConfirmation(buyerEscrow, buyerJid, null);
+    } else if (selectedIndex === 1) {
+      await cancelEscrowByParty(buyerEscrow, voterIdentity, buyerJid);
+    }
+  }
+}
+
+async function startBot() {
+  if (!baileysApi) {
+    baileysApi = await import("@whiskeysockets/baileys");
+  }
+
+  const makeWASocket = baileysApi.default || baileysApi.makeWASocket;
+  const { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion } = baileysApi;
+
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+
+  sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: "silent" }),
+    browser: [BOT_NAME, "Chrome", "1.0.0"],
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    getMessage: async (key) => {
+      if (key && key.id && pollMessageStore.has(key.id)) {
+        return pollMessageStore.get(key.id);
+      }
+      return undefined;
+    }
+  });
+
+  sock.ev.on("creds.update", saveCreds);
+
+  sock.ev.on("connection.update", async (update) => {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) {
+      botStatus = "qr";
       try {
-        await client.sendMessage(
-          sellerChatId,
-          `🎟️ *Compra Segura ${escrow.id}*\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF, se verificará automáticamente). _(O escribe \`!cancelar\`)_`
-        );
-      } catch (err) {
-        console.error("Error enviando privado al vendedor:", err.message || err);
-        escrow.status = ESCROW_STATUS.CANCELLED;
+        latestQrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
+      } catch (_) {}
+      console.log("\nEscanea este QR en /qr o desde la terminal:\n");
+      qrcode.generate(qr, { small: true });
+    }
+
+    if (connection === "open") {
+      botStatus = "ready";
+      latestQrDataUrl = "";
+      console.log(`${BOT_NAME} conectado con Baileys (bajo consumo RAM).`);
+      console.log(`Admin Compra Segura: +${ESCROW_ADMIN_PHONE}`);
+      console.log("Comandos activos: !compra, !sospechosos, !reportar, !fiable, !limpiar");
+      await configureBotProfile();
+      await syncAllGroups();
+    }
+
+    if (connection === "close") {
+      const statusCode =
+        lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
+          ? lastDisconnect.error.output.statusCode
+          : 0;
+      const loggedOut = statusCode === DisconnectReason.loggedOut;
+      botStatus = loggedOut ? "logged_out" : "reconnecting";
+      console.log(`Conexión cerrada (código ${statusCode}). ${loggedOut ? "Sesión cerrada." : "Reconectando..."}`);
+
+      if (loggedOut) {
+        try {
+          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        } catch (_) {}
+      }
+
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => {
+        startBot().catch((err) => console.error("Error reconectando:", err.message || err));
+      }, 3000);
+    }
+  });
+
+  sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (type !== "notify") return;
+    for (const rawMsg of messages || []) {
+      try {
+        if (!rawMsg || !rawMsg.message || rawMsg.key.fromMe) continue;
+        const remoteJid = rawMsg.key.remoteJid;
+        if (!remoteJid || remoteJid === "status@broadcast") continue;
+
+        if (isGroupJid(remoteJid)) {
+          await handleGroupMessage(rawMsg);
+        } else {
+          await handlePrivateMessage(rawMsg);
+        }
+      } catch (error) {
+        console.error("Error procesando mensaje:", error.message || error);
+      }
+    }
+  });
+
+  sock.ev.on("messages.update", async (updates) => {
+    for (const { key, update } of updates || []) {
+      try {
+        if (update && update.pollUpdates) {
+          await handlePollUpdate(key, update.pollUpdates);
+        }
+      } catch (error) {
+        console.error("Error procesando voto de encuesta:", error.message || error);
+      }
+    }
+  });
+
+  sock.ev.on("group-participants.update", async (ev) => {
+    try {
+      const groupId = ev.id;
+      const meta = await sock.groupMetadata(groupId);
+      const groupName = meta.subject || "";
+      if (!isAllowedGroupName(groupName)) return;
+
+      const authorIdentity = ev.author ? identityFromJid(ev.author) : null;
+      const participants = Array.isArray(ev.participants) ? ev.participants : [];
+
+      if (ev.action === "add") {
+        for (const pJid of participants) {
+          const memberIdentity = identityFromJid(pJid);
+          if (!memberIdentity.key) continue;
+
+          // Auto-kick blacklisted users
+          const bannedEntry = isBlacklisted(store, memberIdentity);
+          if (bannedEntry) {
+            try {
+              await sock.groupParticipantsUpdate(groupId, [pJid], "remove");
+              const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
+              if (adminJid) {
+                await sendText(
+                  adminJid,
+                  `🔨 *Auto-expulsión:* ${formatDisplayName(memberIdentity)} (lista negra) intentó entrar a *${groupName}*.`
+                );
+              }
+            } catch (err) {
+              console.error("No se pudo auto-expulsar:", err.message || err);
+            }
+            continue;
+          }
+
+          // Alert possible multi-account matching a banned user's name
+          const possibleAlt = findPossibleAltOfBlacklisted(store, memberIdentity);
+          if (possibleAlt) {
+            await sendAdminBanAlert({
+              groupId,
+              groupName,
+              target: memberIdentity,
+              reasonText: `Posible multicuenta de usuario baneado (*${possibleAlt.name}*, +${possibleAlt.phone}).`
+            });
+          }
+
+          const addedByOther =
+            authorIdentity && authorIdentity.key && !matchesUser(authorIdentity, memberIdentity);
+
+          const memberRecord = upsertMember(store, groupId, groupName, memberIdentity, {
+            timestamp: Date.now(),
+            exactJoin: true,
+            joinType: addedByOther ? "add" : "invite",
+            invitedBy: addedByOther ? authorIdentity.key : ""
+          });
+
+          if (addedByOther) {
+            recordInvite(store, groupId, groupName, authorIdentity, memberIdentity.key, Date.now());
+          }
+
+          if (AUTO_ANTI_SCAM && memberRecord) {
+            const displayName = formatDisplayName(memberIdentity);
+            if (memberRecord.reports && memberRecord.reports.length > 0) {
+              await sendText(
+                groupId,
+                `🚨 *Alerta:* ${displayName} volvió a entrar y tiene *${memberRecord.reports.length} reporte(s)*.`
+              );
+            } else {
+              const contactInfo = await fetchContactProfileInfo(memberIdentity.rawId);
+              const isForeign =
+                DEFAULT_COUNTRY_CODE &&
+                memberIdentity.phone &&
+                !memberIdentity.phone.startsWith(DEFAULT_COUNTRY_CODE);
+              if (isForeign && contactInfo.hasProfilePic === false) {
+                await sendText(
+                  groupId,
+                  `⚠️ *Cuenta sospechosa:* ${displayName} (prefijo extranjero y sin foto).`
+                );
+              }
+            }
+          }
+        }
         saveStore(store);
-        await replyPrivately(message, sender, "❌ No pude escribir al vendedor. Pídele que me hable primero.");
-        return;
+      } else if (ev.action === "remove") {
+        for (const pJid of participants) {
+          const identity = identityFromJid(pJid);
+          if (identity.key) {
+            markMemberLeft(store, groupId, identity.key, Date.now());
+          }
+        }
+        saveStore(store);
       }
-
-      await replyPrivately(
-        message,
-        sender,
-        `🛡️ *${escrow.id} iniciada* con *${formatParty(escrow.seller)}*.\n📩 Ya le pedí el *PDF* por privado. Te aviso aquí cuando pase la verificación.`
-      );
-      return;
+    } catch (error) {
+      console.error("Error en group-participants.update:", error.message || error);
     }
+  });
+}
 
-    // 2. !sospechosos
-    if (command === "!sospechosos") {
-      await replyPrivately(message, sender, buildSuspiciousText(groupId, groupName));
-      return;
-    }
-
-    // 3. !reportar
-    if (command === "!reportar") {
-      const mentionedIds = Array.isArray(message.mentionedIds) ? message.mentionedIds : [];
-      if (!args && mentionedIds.length === 0) {
-        await replyPrivately(message, sender, "❗ Uso: `!reportar @user motivo`");
-        return;
-      }
-
-      const argTokens = args.split(/\s+/).filter(Boolean);
-      const targetQuery = mentionedIds.length > 0 ? "" : (argTokens[0] || "");
-      const reasonTokens = mentionedIds.length > 0
-        ? argTokens.filter((t) => !t.startsWith("@"))
-        : argTokens.slice(1);
-      const reason = reasonTokens.join(" ").trim() || "Posible estafa";
-
-      const lookup = await findParticipantByQuery(chat, targetQuery, mentionedIds);
-      if (lookup.status !== "found") {
-        await replyPrivately(message, sender, "❌ Usuario no encontrado.");
-        return;
-      }
-
-      const { participant } = lookup;
-      if (participant.key === sender.key) {
-        await replyPrivately(message, sender, "❗ No puedes reportarte a ti mismo.");
-        return;
-      }
-
-      const result = addReport(store, groupId, groupName, participant, sender.key, reason, Date.now());
-      saveStore(store);
-
-      await replyPrivately(
-        message,
-        sender,
-        `🚨 Reporte guardado contra *${formatDisplayName(participant)}* (${result.total} en total).`
-      );
-      return;
-    }
-
-    // 4. !fiable (Admin)
-    if (command === "!fiable") {
-      const isAdmin = await isSenderGroupAdmin(chat, senderRawId, sender);
-      if (!isAdmin) {
-        await replyPrivately(message, sender, "🔒 Solo admins.");
-        return;
-      }
-
-      const mentionedIds = Array.isArray(message.mentionedIds) ? message.mentionedIds : [];
-      const tokens = args.split(/\s+/).filter(Boolean);
-      const removeMode = tokens[0] && tokens[0].toLowerCase() === "quitar";
-      const targetQuery = removeMode ? (tokens[1] || "") : (tokens[0] || "");
-
-      if (!targetQuery && mentionedIds.length === 0) {
-        await replyPrivately(message, sender, "❗ Uso: `!fiable @user` o `!fiable quitar @user`");
-        return;
-      }
-
-      const lookup = await findParticipantByQuery(chat, targetQuery, mentionedIds);
-      if (lookup.status !== "found") {
-        await replyPrivately(message, sender, "❌ Usuario no encontrado.");
-        return;
-      }
-
-      const { participant } = lookup;
-      setMemberVerified(store, groupId, groupName, participant, !removeMode, sender.key, Date.now());
-      saveStore(store);
-
-      await replyPrivately(
-        message,
-        sender,
-        removeMode
-          ? `ℹ️ Verificación quitada a *${formatDisplayName(participant)}*.`
-          : `✅ *${formatDisplayName(participant)}* verificado como fiable.`
-      );
-      return;
-    }
-
-    // 5. !limpiar (Admin)
-    if (command === "!limpiar") {
-      const isAdmin = await isSenderGroupAdmin(chat, senderRawId, sender);
-      if (!isAdmin) {
-        await replyPrivately(message, sender, "🔒 Solo admins.");
-        return;
-      }
-
-      const mentionedIds = Array.isArray(message.mentionedIds) ? message.mentionedIds : [];
-      if (!args && mentionedIds.length === 0) {
-        await replyPrivately(message, sender, "❗ Uso: `!limpiar @user`");
-        return;
-      }
-
-      const lookup = await findParticipantByQuery(chat, args, mentionedIds);
-      if (lookup.status !== "found") {
-        await replyPrivately(message, sender, "❌ Usuario no encontrado.");
-        return;
-      }
-
-      const { participant } = lookup;
-      const cleared = clearReports(store, groupId, participant.key, participant.lid);
-      saveStore(store);
-
-      await replyPrivately(
-        message,
-        sender,
-        `🧹 Borrados *${cleared}* reporte(s) de *${formatDisplayName(participant)}*.`
-      );
-    }
-  } catch (error) {
-    console.error("Error procesando mensaje:", error.message || error);
-  }
+startBot().catch((err) => {
+  console.error("Error fatal iniciando el bot:", err);
+  process.exit(1);
 });
-
-client.initialize();

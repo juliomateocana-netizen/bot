@@ -159,6 +159,17 @@ function saveTicketMedia(escrow, media) {
   return escrow.ticket;
 }
 
+function loadTicketBuffer(escrow) {
+  if (!escrow || !escrow.ticket || !escrow.ticket.filePath) return null;
+  if (!fs.existsSync(escrow.ticket.filePath)) return null;
+
+  return {
+    buffer: fs.readFileSync(escrow.ticket.filePath),
+    mimetype: escrow.ticket.mimetype || "application/pdf",
+    filename: escrow.ticket.filename || `entrada_${escrow.id}.pdf`
+  };
+}
+
 function loadTicketMedia(escrow, MessageMedia) {
   if (!escrow || !escrow.ticket || !escrow.ticket.filePath) return null;
   if (!fs.existsSync(escrow.ticket.filePath)) return null;
@@ -202,6 +213,7 @@ module.exports = {
   getEscrowByAdminPollId,
   getEscrowByBuyerPollId,
   saveTicketMedia,
+  loadTicketBuffer,
   loadTicketMedia,
   formatParty,
   formatEscrowStatusText
