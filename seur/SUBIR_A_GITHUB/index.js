@@ -24,6 +24,7 @@ const {
   findPossibleAltOfBlacklisted,
   findDuplicateTicket,
   registerUsedTicket,
+  unlockMemberGreeting,
   setMemberVerified,
   recordInvite
 } = require("./store");
@@ -88,7 +89,9 @@ const store = ensureEscrowStore(loadStore());
 const lastReplyByUser = new Map();
 const lastAutoWarnByUser = new Map();
 const lastMatchDmByUser = new Map();
+const lastGreetingRemindByUser = new Map();
 const MATCH_DM_COOLDOWN_MS = 2 * 60 * 1000;
+const GREETING_REMIND_COOLDOWN_MS = 60 * 1000;
 const banPolls = new Map(); // pollId -> { groupId, groupName, target }
 const pollMessageStore = new Map(); // pollId -> WAMessage.message
 const processedMessageIds = new Set(); // Prevent duplicate command processing
@@ -994,6 +997,19 @@ async function handlePrivateMessage(rawMsg) {
   const first = tokens[0] ? tokens[0].toLowerCase() : "";
   const maybeId = tokens[1] ? tokens[1].toUpperCase().replace(/^#/, "") : "";
 
+  // 0) Unlock new group member when they say "hola" privately to the bot
+  if (body && /\bhola+\b/i.test(body)) {
+    const unlockedGroups = unlockMemberGreeting(store, sender);
+    if (unlockedGroups.length > 0) {
+      saveStore(store);
+      await sendText(
+        senderJid,
+        `✅ ¡Listo! Ya puedes escribir en *${unlockedGroups.join(", ")}*.`
+      );
+      return;
+    }
+  }
+
   // 1) Admin text confirmation fallback
   if (isEscrowAdmin(sender) && body) {
     if (first === "!pendientes" || first === "pendientes") {
@@ -1350,6 +1366,29 @@ async function handleGroupMessage(rawMsg) {
 
   const senderRecord = recordMessageActivity(store, groupId, groupName, sender, Date.now());
   saveStore(store);
+
+  // Enforce greeting verification for newly joined members (admins are exempt)
+  if (senderRecord && senderRecord.verifiedGreeting === false && !isSenderAdminInMeta(meta, sender)) {
+    try {
+      await sock.sendMessage(groupId, { delete: rawMsg.key });
+    } catch (err) {
+      console.error("No se pudo borrar mensaje de usuario no verificado:", err.message || err);
+    }
+
+    const remindKey = `${groupId}:${sender.key}`;
+    const lastRemind = lastGreetingRemindByUser.get(remindKey) || 0;
+    if (Date.now() - lastRemind >= GREETING_REMIND_COOLDOWN_MS) {
+      lastGreetingRemindByUser.set(remindKey, Date.now());
+      const botPhone = getBotPhoneDigits();
+      const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=Hola` : "";
+      const mentionJid = participantJid || sender.rawId;
+      await sock.sendMessage(groupId, {
+        text: `🔒 @${jidUser(mentionJid)}, antes de escribir en el grupo envíame *Hola* por privado.${waLink}`,
+        mentions: mentionJid ? [mentionJid] : []
+      });
+    }
+    return;
+  }
 
   // Non-command group messages -> Matchmaker (compro <-> vendo) + Auto anti-scam
   if (!body.startsWith("!")) {
@@ -1898,7 +1937,10 @@ async function startBot() {
 
       if (ev.action === "add") {
         for (const pJid of participants) {
-          const memberIdentity = identityFromJid(pJid);
+          const pMeta = (meta.participants || []).find(
+            (p) => p.id === pJid || p.jid === pJid || p.lid === pJid
+          );
+          const memberIdentity = pMeta ? participantToIdentity(pMeta) : identityFromJid(pJid);
           if (!memberIdentity.key) continue;
 
           // Auto-kick blacklisted users
@@ -1937,11 +1979,22 @@ async function startBot() {
             timestamp: Date.now(),
             exactJoin: true,
             joinType: addedByOther ? "add" : "invite",
-            invitedBy: addedByOther ? authorIdentity.key : ""
+            invitedBy: addedByOther ? authorIdentity.key : "",
+            requireGreeting: true
           });
 
           if (addedByOther) {
             recordInvite(store, groupId, groupName, authorIdentity, memberIdentity.key, Date.now());
+          }
+
+          // Ask new member to say "Hola" privately to unlock group chat
+          if (memberRecord && memberRecord.verifiedGreeting === false) {
+            const botPhone = getBotPhoneDigits();
+            const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=Hola` : "";
+            await sock.sendMessage(groupId, {
+              text: `👋 ¡Bienvenido/a @${jidUser(pJid)}!\n🔒 Para poder escribir en el grupo, envíame primero *Hola* por privado.${waLink}`,
+              mentions: [pJid]
+            });
           }
 
           if (AUTO_ANTI_SCAM && memberRecord) {

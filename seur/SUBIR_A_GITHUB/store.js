@@ -80,6 +80,7 @@ function normalizeMemberDefaults(member) {
   if (typeof member.verified !== "boolean") member.verified = false;
   if (typeof member.scamWarnings !== "number") member.scamWarnings = 0;
   if (typeof member.fakeTicketAttempts !== "number") member.fakeTicketAttempts = 0;
+  if (typeof member.verifiedGreeting !== "boolean") member.verifiedGreeting = true;
   return member;
 }
 
@@ -99,7 +100,8 @@ function upsertMember(store, groupId, groupName, memberInfo, options = {}) {
     timestamp = Date.now(),
     exactJoin = false,
     joinType = "",
-    invitedBy = ""
+    invitedBy = "",
+    requireGreeting = false
   } = options;
 
   if (!key) return null;
@@ -122,7 +124,8 @@ function upsertMember(store, groupId, groupName, memberInfo, options = {}) {
       messageCount: 0,
       reports: [],
       verified: false,
-      scamWarnings: 0
+      scamWarnings: 0,
+      verifiedGreeting: !requireGreeting
     });
   } else {
     normalizeMemberDefaults(existing);
@@ -135,6 +138,7 @@ function upsertMember(store, groupId, groupName, memberInfo, options = {}) {
         existing.rejoinCount += 1;
         existing.joinedAt = timestamp;
         existing.exact = true;
+        if (requireGreeting) existing.verifiedGreeting = false;
       } else if (!existing.exact) {
         existing.joinedAt = timestamp;
         existing.exact = true;
@@ -288,6 +292,33 @@ function findDuplicateTicket(store, fingerprint) {
   return null;
 }
 
+function unlockMemberGreeting(store, userIdentity) {
+  if (!store || !store.groups || !userIdentity) return [];
+  const unlockedGroups = [];
+
+  for (const [groupId, group] of Object.entries(store.groups)) {
+    if (!group || !group.members) continue;
+    for (const [mKey, rawMember] of Object.entries(group.members)) {
+      if (!rawMember || rawMember.verifiedGreeting !== false) continue;
+      const matches =
+        (userIdentity.key && mKey === userIdentity.key) ||
+        (userIdentity.phone && rawMember.phone && userIdentity.phone === rawMember.phone) ||
+        (userIdentity.lid && rawMember.lid && userIdentity.lid === rawMember.lid) ||
+        (userIdentity.lid && mKey === userIdentity.lid);
+
+      if (matches) {
+        rawMember.verifiedGreeting = true;
+        if (userIdentity.phone && !rawMember.phone) rawMember.phone = userIdentity.phone;
+        if (userIdentity.lid && !rawMember.lid) rawMember.lid = userIdentity.lid;
+        if (userIdentity.name && !rawMember.name) rawMember.name = userIdentity.name;
+        unlockedGroups.push(group.name || groupId);
+      }
+    }
+  }
+
+  return unlockedGroups;
+}
+
 function registerUsedTicket(store, fingerprint, info = {}) {
   if (!fingerprint || !fingerprint.fileHash) return null;
   if (!Array.isArray(store.usedTickets)) store.usedTickets = [];
@@ -430,6 +461,7 @@ module.exports = {
   findPossibleAltOfBlacklisted,
   findDuplicateTicket,
   registerUsedTicket,
+  unlockMemberGreeting,
   setMemberVerified,
   recordInvite,
   getInviteCount,
