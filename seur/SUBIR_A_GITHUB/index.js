@@ -594,6 +594,9 @@ async function syncGroupMetadata(meta) {
   }
 
   const group = store.groups[groupId];
+  if (group) {
+    group.syncedOnce = true;
+  }
   if (group && group.members && activeKeys.size > 0) {
     for (const [key, member] of Object.entries(group.members)) {
       if (member.active && !activeKeys.has(key)) {
@@ -1364,6 +1367,23 @@ async function handleGroupMessage(rawMsg) {
     name: rawMsg.pushName || ""
   });
 
+  const groupObjBefore = ensureGroup(store, groupId, groupName);
+  const existedBefore = Boolean(
+    groupObjBefore.members[sender.key] ||
+    (sender.lid && groupObjBefore.lidToKey && groupObjBefore.lidToKey[sender.lid]) ||
+    (sender.phone && groupObjBefore.members[sender.phone])
+  );
+
+  // If the group was already synced and this user was not registered yet, treat them as a new member
+  if (!existedBefore && groupObjBefore.syncedOnce && !isSenderAdminInMeta(meta, sender)) {
+    upsertMember(store, groupId, groupName, sender, {
+      timestamp: Date.now(),
+      exactJoin: true,
+      joinType: "join",
+      requireGreeting: true
+    });
+  }
+
   const senderRecord = recordMessageActivity(store, groupId, groupName, sender, Date.now());
   saveStore(store);
 
@@ -1371,6 +1391,7 @@ async function handleGroupMessage(rawMsg) {
   if (senderRecord && senderRecord.verifiedGreeting === false && !isSenderAdminInMeta(meta, sender)) {
     try {
       await sock.sendMessage(groupId, { delete: rawMsg.key });
+      console.log(`[AUTO-DELETE] Mensaje borrado de usuario no verificado: ${sender.key}`);
     } catch (err) {
       console.error("No se pudo borrar mensaje de usuario no verificado:", err.message || err);
     }
@@ -1932,29 +1953,35 @@ async function startBot() {
       const groupName = meta.subject || "";
       if (!isAllowedGroupName(groupName)) return;
 
-      const authorIdentity = ev.author ? identityFromJid(ev.author) : null;
+      const authorIdentity = ev.author ? identityFromJid(ev.author, { altJid: ev.authorPn || "" }) : null;
       const participants = Array.isArray(ev.participants) ? ev.participants : [];
 
       if (ev.action === "add") {
-        for (const pJid of participants) {
+        for (const pItem of participants) {
+          // Baileys v7 passes GroupParticipant objects { id, jid, phoneNumber, lid }, while v6 passed string JIDs
+          const pJid = typeof pItem === "string" ? pItem : (pItem && pItem.id) || "";
+          if (!pJid) continue;
+
           const pMeta = (meta.participants || []).find(
             (p) => p.id === pJid || p.jid === pJid || p.lid === pJid
           );
-          const memberIdentity = pMeta ? participantToIdentity(pMeta) : identityFromJid(pJid);
+          const mergedParticipant = typeof pItem === "object" && pItem !== null
+            ? { ...(pMeta || {}), ...pItem }
+            : (pMeta || { id: pJid });
+          const memberIdentity = participantToIdentity(mergedParticipant);
           if (!memberIdentity.key) continue;
+
+          console.log(`[JOIN] grupo="${groupName}" user=${memberIdentity.key} phone=${memberIdentity.phone} lid=${memberIdentity.lid}`);
 
           // Auto-kick blacklisted users
           const bannedEntry = isBlacklisted(store, memberIdentity);
           if (bannedEntry) {
             try {
               await sock.groupParticipantsUpdate(groupId, [pJid], "remove");
-              const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
-              if (adminJid) {
-                await sendText(
-                  adminJid,
-                  `🔨 *Auto-expulsión:* ${formatDisplayName(memberIdentity)} (lista negra) intentó entrar a *${groupName}*.`
-                );
-              }
+              await sendPrivateText(
+                ESCROW_ADMIN_PHONE,
+                `🔨 *Auto-expulsión:* ${formatDisplayName(memberIdentity)} (lista negra) intentó entrar a *${groupName}*.`
+              );
             } catch (err) {
               console.error("No se pudo auto-expulsar:", err.message || err);
             }
@@ -2021,8 +2048,12 @@ async function startBot() {
         }
         saveStore(store);
       } else if (ev.action === "remove") {
-        for (const pJid of participants) {
-          const identity = identityFromJid(pJid);
+        for (const pItem of participants) {
+          const pJid = typeof pItem === "string" ? pItem : (pItem && pItem.id) || "";
+          if (!pJid) continue;
+          const identity = typeof pItem === "object" && pItem !== null
+            ? participantToIdentity(pItem)
+            : identityFromJid(pJid);
           if (identity.key) {
             markMemberLeft(store, groupId, identity.key, Date.now());
           }
