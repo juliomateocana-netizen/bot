@@ -205,15 +205,21 @@ function getCandidatePrivateJids(partyOrPhone) {
     if (j && !list.includes(j)) list.push(j);
   };
   if (!partyOrPhone) return list;
+
   if (typeof partyOrPhone === "string") {
+    const digits = cleanPhone(partyOrPhone);
+    const cachedLid = digits && phoneToLidCache.get(digits);
+    if (cachedLid) push(cachedLid);
     push(partyOrPhone.includes("@") ? partyOrPhone : phoneToJid(partyOrPhone));
     return list;
   }
+
   const phone = partyOrPhone.phone || (partyOrPhone.lid && lidToPhoneCache.get(partyOrPhone.lid)) || "";
+  const lid = partyOrPhone.lid || (phone && phoneToLidCache.get(phone)) || "";
+
+  // WhatsApp 2026 prefers @lid for LID-migrated accounts; fall back to @s.whatsapp.net
+  if (lid) push(lid);
   if (phone) push(phoneToJid(phone));
-  if (partyOrPhone.rawId && String(partyOrPhone.rawId).endsWith("@s.whatsapp.net")) push(partyOrPhone.rawId);
-  if (partyOrPhone.participantJid && String(partyOrPhone.participantJid).endsWith("@s.whatsapp.net")) push(partyOrPhone.participantJid);
-  if (partyOrPhone.lid) push(partyOrPhone.lid);
   if (partyOrPhone.rawId) push(partyOrPhone.rawId);
   if (partyOrPhone.participantJid) push(partyOrPhone.participantJid);
   return list;
@@ -224,13 +230,14 @@ function getPrivateJid(partyOrPhone) {
   return candidates[0] || "";
 }
 
-async function sendPrivateText(partyOrPhone, text) {
+async function sendPrivateContent(partyOrPhone, content) {
   const candidates = getCandidatePrivateJids(partyOrPhone);
   let lastErr = null;
   for (const jid of candidates) {
     try {
-      await sendText(jid, text);
-      return jid;
+      const res = await sock.sendMessage(jid, content);
+      console.log(`[PRIVADO OK] -> ${jid}`);
+      return { jid, res };
     } catch (err) {
       lastErr = err;
       console.error(`Fallo enviando privado a ${jid}:`, err.message || err);
@@ -238,6 +245,25 @@ async function sendPrivateText(partyOrPhone, text) {
   }
   if (lastErr) throw lastErr;
   throw new Error("No valid private JID");
+}
+
+async function sendPrivateText(partyOrPhone, text) {
+  const { jid } = await sendPrivateContent(partyOrPhone, { text });
+  return jid;
+}
+
+async function sendPrivatePoll(partyOrPhone, name, values) {
+  const { res } = await sendPrivateContent(partyOrPhone, {
+    poll: { name, values, selectableCount: 1 }
+  });
+  if (res && res.key && res.key.id && res.message) {
+    pollMessageStore.set(res.key.id, res.message);
+    if (pollMessageStore.size > 300) {
+      const oldest = pollMessageStore.keys().next().value;
+      pollMessageStore.delete(oldest);
+    }
+  }
+  return res;
 }
 
 function getBotPhoneDigits() {
@@ -566,16 +592,13 @@ function buildSuspiciousText(groupId, groupName) {
 }
 
 async function sendAdminBanAlert({ groupId, groupName, target, reasonText }) {
-  const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
-  if (!adminJid) return;
-
   try {
-    await sendText(
-      adminJid,
+    await sendPrivateText(
+      ESCROW_ADMIN_PHONE,
       `🚨 *ALERTA DE EXPULSIÓN — ${groupName}*\n👤 *${formatParty(target)}*\n📌 ${reasonText}`
     );
-    const pollMsg = await sendPoll(
-      adminJid,
+    const pollMsg = await sendPrivatePoll(
+      ESCROW_ADMIN_PHONE,
       `¿Expulsar y banear a ${formatParty(target)}?`,
       ["🔨 Expulsar del grupo y banear", "ℹ️ Ignorar"]
     );
@@ -620,12 +643,6 @@ async function kickAndBlacklistUser({ groupId, target, reason, adminJid }) {
 }
 
 async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, proofMime = "image/jpeg") {
-  const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
-  if (!adminJid) {
-    if (buyerJid) await sendText(buyerJid, "❌ No pude contactar con el administrador.");
-    return false;
-  }
-
   const summaryLines = [
     `💳 *CONFIRMAR PAGO — ${escrow.id}*`,
     `🛒 Comprador: *${formatParty(escrow.buyer)}*`,
@@ -636,30 +653,36 @@ async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, pr
   }
   const summary = summaryLines.join("\n");
 
-  if (proofBuffer) {
-    await sock.sendMessage(adminJid, { image: proofBuffer, mimetype: proofMime, caption: summary });
-  } else {
-    await sendText(adminJid, summary);
-  }
+  try {
+    if (proofBuffer) {
+      await sendPrivateContent(ESCROW_ADMIN_PHONE, { image: proofBuffer, mimetype: proofMime, caption: summary });
+    } else {
+      await sendPrivateText(ESCROW_ADMIN_PHONE, summary);
+    }
 
-  const pollMsg = await sendPoll(
-    adminJid,
-    `¿Confirmar pago ${escrow.id}?`,
-    ["✅ SÍ, confirmar y entregar entrada", "❌ NO, rechazar pago"]
-  );
-
-  escrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
-  escrow.buyerPollMsgId = null;
-  escrow.adminPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
-  saveStore(store);
-
-  if (buyerJid) {
-    await sendText(
-      buyerJid,
-      `⏳ *${escrow.id}* enviado a confirmación. En cuanto el admin confirme, te mando el PDF aquí.`
+    const pollMsg = await sendPrivatePoll(
+      ESCROW_ADMIN_PHONE,
+      `¿Confirmar pago ${escrow.id}?`,
+      ["✅ SÍ, confirmar y entregar entrada", "❌ NO, rechazar pago"]
     );
+
+    escrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
+    escrow.buyerPollMsgId = null;
+    escrow.adminPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
+    saveStore(store);
+
+    if (buyerJid) {
+      await sendText(
+        buyerJid,
+        `⏳ *${escrow.id}* enviado a confirmación. En cuanto el admin confirme, te mando el PDF aquí.`
+      );
+    }
+    return true;
+  } catch (err) {
+    console.error("Error enviando confirmación al admin:", err.message || err);
+    if (buyerJid) await sendText(buyerJid, "❌ No pude contactar con el administrador.");
+    return false;
   }
-  return true;
 }
 
 async function cancelEscrowByParty(escrow, actorIdentity, actorJid) {
@@ -701,31 +724,24 @@ async function confirmEscrowPayment(escrow, adminJid = "") {
   escrow.adminPollMsgId = null;
   saveStore(store);
 
-  const buyerJid = getPrivateJid(escrow.buyer);
-  const sellerJid = getPrivateJid(escrow.seller);
-
-  if (buyerJid) {
-    try {
-      await sock.sendMessage(buyerJid, {
-        document: ticket.buffer,
-        mimetype: ticket.mimetype,
-        fileName: ticket.filename,
-        caption: `🎟️ *¡Pago confirmado (${escrow.id})!* Aquí tienes tu entrada en PDF.`
-      });
-    } catch (error) {
-      console.error("Error enviando PDF al comprador:", error.message || error);
-      if (adminJid) {
-        await sendText(adminJid, `⚠️ Confirmado *${escrow.id}*, pero falló el envío al comprador.`);
-      }
-      return false;
+  try {
+    await sendPrivateContent(escrow.buyer, {
+      document: ticket.buffer,
+      mimetype: ticket.mimetype,
+      fileName: ticket.filename,
+      caption: `🎟️ *¡Pago confirmado (${escrow.id})!* Aquí tienes tu entrada en PDF.`
+    });
+  } catch (error) {
+    console.error("Error enviando PDF al comprador:", error.message || error);
+    if (adminJid) {
+      await sendText(adminJid, `⚠️ Confirmado *${escrow.id}*, pero falló el envío al comprador.`);
     }
+    return false;
   }
 
-  if (sellerJid) {
-    try {
-      await sendText(sellerJid, `✅ *${escrow.id}* completada. Pago confirmado y entrada entregada.`);
-    } catch (_) {}
-  }
+  try {
+    await sendPrivateText(escrow.seller, `✅ *${escrow.id}* completada. Pago confirmado y entrada entregada.`);
+  } catch (_) {}
 
   if (adminJid) {
     await sendText(adminJid, `✅ *${escrow.id}* confirmada y entrada entregada.`);
@@ -740,24 +756,21 @@ async function rejectEscrowPayment(escrow, adminJid = "") {
   escrow.adminPollMsgId = null;
   saveStore(store);
 
-  const buyerJid = getPrivateJid(escrow.buyer);
   const sellerPhoneText = escrow.seller.phone ? `+${escrow.seller.phone}` : formatParty(escrow.seller);
 
-  if (buyerJid) {
-    try {
-      await sendText(
-        buyerJid,
-        `❌ Pago no confirmado (*${escrow.id}*). Revisa el Bizum a *${sellerPhoneText}* y pulsa el botón o escribe *!pagado*.`
-      );
-      const pollMsg = await sendPoll(
-        buyerJid,
-        `💳 ${escrow.id} — ¿Ya pagaste a ${sellerPhoneText}?`,
-        ["💳 Ya he pagado (avisar al admin)", "❌ Cancelar compra"]
-      );
-      escrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
-      saveStore(store);
-    } catch (_) {}
-  }
+  try {
+    await sendPrivateText(
+      escrow.buyer,
+      `❌ Pago no confirmado (*${escrow.id}*). Revisa el Bizum a *${sellerPhoneText}* y pulsa el botón o escribe *!pagado*.`
+    );
+    const pollMsg = await sendPrivatePoll(
+      escrow.buyer,
+      `💳 ${escrow.id} — ¿Ya pagaste a ${sellerPhoneText}?`,
+      ["💳 Ya he pagado (avisar al admin)", "❌ Cancelar compra"]
+    );
+    escrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
+    saveStore(store);
+  } catch (_) {}
 
   if (adminJid) {
     await sendText(adminJid, `❌ *${escrow.id}* rechazada. Comprador avisado.`);
@@ -979,36 +992,33 @@ async function handlePrivateMessage(rawMsg) {
     );
   }
 
-  const buyerJid = getPrivateJid(targetEscrow.buyer);
   const sellerPhoneDisplay = targetEscrow.seller.phone
     ? `+${targetEscrow.seller.phone}`
     : formatParty(targetEscrow.seller);
 
-  if (buyerJid) {
-    try {
-      const headerLine =
-        pdfCheck.verdict === "SOSPECHOSO"
-          ? `⚠️ *Entrada PDF con alertas (${targetEscrow.id})*`
-          : `✅ *Entrada PDF verificada (${targetEscrow.id})*`;
+  try {
+    const headerLine =
+      pdfCheck.verdict === "SOSPECHOSO"
+        ? `⚠️ *Entrada PDF con alertas (${targetEscrow.id})*`
+        : `✅ *Entrada PDF verificada (${targetEscrow.id})*`;
 
-      await sendText(
-        buyerJid,
-        [
-          headerLine,
-          formatPdfCheckShort(pdfCheck),
-          `💳 Haz el Bizum/transferencia a *${sellerPhoneDisplay}* y pulsa el botón:`
-        ].join("\n")
-      );
-      const pollMsg = await sendPoll(
-        buyerJid,
-        `💳 ${targetEscrow.id} — ¿Ya pagaste a ${sellerPhoneDisplay}?`,
-        ["💳 Ya he pagado (avisar al admin)", "❌ Cancelar compra"]
-      );
-      targetEscrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
-      saveStore(store);
-    } catch (error) {
-      console.error("Error avisando al comprador:", error.message || error);
-    }
+    await sendPrivateText(
+      targetEscrow.buyer,
+      [
+        headerLine,
+        formatPdfCheckShort(pdfCheck),
+        `💳 Haz el Bizum/transferencia a *${sellerPhoneDisplay}* y pulsa el botón:`
+      ].join("\n")
+    );
+    const pollMsg = await sendPrivatePoll(
+      targetEscrow.buyer,
+      `💳 ${targetEscrow.id} — ¿Ya pagaste a ${sellerPhoneDisplay}?`,
+      ["💳 Ya he pagado (avisar al admin)", "❌ Cancelar compra"]
+    );
+    targetEscrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
+    saveStore(store);
+  } catch (error) {
+    console.error("Error avisando al comprador:", error.message || error);
   }
 }
 
