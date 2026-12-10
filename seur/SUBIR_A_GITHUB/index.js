@@ -68,6 +68,7 @@ const banPolls = new Map(); // pollMsgId -> { groupId, groupName, target }
 const FAKE_TICKET_BAN_THRESHOLD = 7; // Alert admin when attempts > 7 (8+)
 
 let botStatus = "starting";
+let loadingInfo = "";
 let latestQrDataUrl = "";
 
 if (!fs.existsSync(DATA_DIR)) {
@@ -87,7 +88,13 @@ const client = new Client({
       "--disable-setuid-sandbox",
       "--disable-dev-shm-usage",
       "--disable-gpu",
-      "--no-first-run"
+      "--disable-software-rasterizer",
+      "--disable-extensions",
+      "--mute-audio",
+      "--no-first-run",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding"
     ]
   }
 });
@@ -98,19 +105,19 @@ const server = http.createServer((req, res) => {
 
   if (urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ ok: true, status: botStatus, bot: BOT_NAME }));
+    res.end(JSON.stringify({ ok: true, status: botStatus, loading: loadingInfo, bot: BOT_NAME }));
     return;
   }
 
   if (urlPath === "/" || urlPath === "/qr") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     const refreshMeta = botStatus === "ready" ? "" : '<meta http-equiv="refresh" content="5">';
-    let bodyHtml = "<p>Iniciando WhatsApp Web... espera unos segundos.</p>";
+    let bodyHtml = `<p>Iniciando WhatsApp Web... ${loadingInfo}</p>`;
 
     if (botStatus === "ready") {
       bodyHtml = '<p style="color:#4ade80;font-size:1.2rem;">✅ Bot conectado y activo.</p>';
-    } else if (botStatus === "authenticated") {
-      bodyHtml = '<p style="color:#60a5fa;">🔄 Autenticado, cargando grupos...</p>';
+    } else if (botStatus === "authenticated" || botStatus === "loading") {
+      bodyHtml = `<p style="color:#60a5fa;">🔄 Conectando... ${loadingInfo || "espera un momento"}</p>`;
     } else if (latestQrDataUrl) {
       bodyHtml = `<p>Escanea este QR en WhatsApp &gt; Dispositivos vinculados:</p><img src="${latestQrDataUrl}" alt="QR WhatsApp" style="background:#fff;padding:12px;border-radius:12px;max-width:300px;" />`;
     }
@@ -895,8 +902,15 @@ async function handlePrivateMessage(message) {
   }
 }
 
+client.on("loading_screen", (percent, message) => {
+  botStatus = "loading";
+  loadingInfo = `${percent}% (${message || "cargando"})`;
+  console.log(`Cargando WhatsApp: ${percent}% - ${message}`);
+});
+
 client.on("qr", async (qr) => {
   botStatus = "qr";
+  loadingInfo = "";
   try {
     latestQrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
   } catch (_) {}
