@@ -1,5 +1,6 @@
 require("dotenv").config();
 
+const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
@@ -68,6 +69,7 @@ const lastReplyByUser = new Map();
 const lastAutoWarnByUser = new Map();
 const banPolls = new Map(); // pollId -> { groupId, groupName, target }
 const pollMessageStore = new Map(); // pollId -> WAMessage.message
+const processedMessageIds = new Set(); // Prevent duplicate command processing
 const lidToPhoneCache = new Map(); // lid -> phone digits
 const phoneToLidCache = new Map(); // phone digits -> lid
 
@@ -662,26 +664,17 @@ async function kickAndBlacklistUser({ groupId, target, reason, adminJid }) {
 }
 
 async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, proofMime = "image/jpeg") {
-  const summaryLines = [
-    `💳 *CONFIRMAR PAGO — ${escrow.id}*`,
-    `🛒 Comprador: *${formatParty(escrow.buyer)}*`,
-    `🎟️ Vendedor: *${formatParty(escrow.seller)}*`
-  ];
-  if (escrow.pdfCheck) {
-    summaryLines.push(formatPdfCheckShort(escrow.pdfCheck));
-  }
-  const summary = summaryLines.join("\n");
+  const pdfLine = escrow.pdfCheck ? `\n${formatPdfCheckShort(escrow.pdfCheck)}` : "";
+  const summary = `💳 CONFIRMAR PAGO ${escrow.id}\n🛒 ${formatParty(escrow.buyer)} → 🎟️ ${formatParty(escrow.seller)}${pdfLine}`;
 
   try {
     if (proofBuffer) {
       await sendPrivateContent(ESCROW_ADMIN_PHONE, { image: proofBuffer, mimetype: proofMime, caption: summary });
-    } else {
-      await sendPrivateText(ESCROW_ADMIN_PHONE, summary);
     }
 
     const pollMsg = await sendPrivatePoll(
       ESCROW_ADMIN_PHONE,
-      `¿Confirmar pago ${escrow.id}?`,
+      proofBuffer ? `¿Confirmar pago ${escrow.id}?` : summary,
       ["✅ SÍ, confirmar y entregar entrada", "❌ NO, rechazar pago"]
     );
 
@@ -1018,20 +1011,13 @@ async function handlePrivateMessage(rawMsg) {
   try {
     const headerLine =
       pdfCheck.verdict === "SOSPECHOSO"
-        ? `⚠️ *Entrada PDF con alertas (${targetEscrow.id})*`
-        : `✅ *Entrada PDF verificada (${targetEscrow.id})*`;
+        ? `⚠️ Entrada PDF con alertas (${targetEscrow.id})`
+        : `✅ Entrada PDF verificada (${targetEscrow.id})`;
 
-    await sendPrivateText(
-      targetEscrow.buyer,
-      [
-        headerLine,
-        formatPdfCheckShort(pdfCheck),
-        `💳 Haz el Bizum/transferencia a *${sellerPhoneDisplay}* y pulsa el botón:`
-      ].join("\n")
-    );
+    const pollTitle = `${headerLine}\n${formatPdfCheckShort(pdfCheck)}\n💳 Paga a ${sellerPhoneDisplay} y pulsa abajo:`;
     const pollMsg = await sendPrivatePoll(
       targetEscrow.buyer,
-      `💳 ${targetEscrow.id} — ¿Ya pagaste a ${sellerPhoneDisplay}?`,
+      pollTitle,
       ["💳 Ya he pagado (avisar al admin)", "❌ Cancelar compra"]
     );
     targetEscrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
@@ -1316,6 +1302,29 @@ async function handleGroupMessage(rawMsg) {
   }
 }
 
+function resolvePollSelectedIndex(pollCreation, pollUpdates) {
+  const opts =
+    (pollCreation && pollCreation.pollCreationMessage && pollCreation.pollCreationMessage.options) ||
+    (pollCreation && pollCreation.pollCreationMessageV2 && pollCreation.pollCreationMessageV2.options) ||
+    (pollCreation && pollCreation.pollCreationMessageV3 && pollCreation.pollCreationMessageV3.options) ||
+    [];
+
+  const optionHashes = opts.map((opt) =>
+    crypto.createHash("sha256").update(Buffer.from(opt.optionName || "", "utf8")).digest("hex")
+  );
+
+  for (let i = pollUpdates.length - 1; i >= 0; i--) {
+    const vote = pollUpdates[i] && pollUpdates[i].vote;
+    if (!vote || !Array.isArray(vote.selectedOptions) || vote.selectedOptions.length === 0) continue;
+    for (const rawOpt of vote.selectedOptions) {
+      const hex = Buffer.from(rawOpt).toString("hex");
+      const idx = optionHashes.indexOf(hex);
+      if (idx !== -1) return idx;
+    }
+  }
+  return -1;
+}
+
 async function handlePollUpdate(key, pollUpdates) {
   const pollId = key && key.id;
   if (!pollId || !Array.isArray(pollUpdates) || pollUpdates.length === 0) return;
@@ -1332,16 +1341,11 @@ async function handlePollUpdate(key, pollUpdates) {
     return;
   }
 
-  const votes = baileysApi.getAggregateVotesInPollMessage({
-    message: pollCreation,
-    pollUpdates
-  });
-
-  const selectedIndex = votes.findIndex((v) => Array.isArray(v.voters) && v.voters.length > 0);
+  const selectedIndex = resolvePollSelectedIndex(pollCreation, pollUpdates);
   console.log(`[POLL VOTE] pollId=${pollId} selectedIndex=${selectedIndex}`);
   if (selectedIndex === -1) return;
 
-  const voterJid = votes[selectedIndex].voters[0];
+  const voterJid = (latestUpdate && latestUpdate.pollUpdateMessageKey && (latestUpdate.pollUpdateMessageKey.participant || latestUpdate.pollUpdateMessageKey.remoteJid)) || "";
   const voterIdentity = identityFromJid(voterJid);
 
   // A) Admin ban/kick Poll (1:1 private chat with admin)
@@ -1476,6 +1480,15 @@ async function startBot() {
     for (const rawMsg of messages || []) {
       try {
         if (!rawMsg || !rawMsg.message || rawMsg.key.fromMe) continue;
+        const msgId = rawMsg.key && rawMsg.key.id;
+        if (msgId) {
+          if (processedMessageIds.has(msgId)) continue;
+          processedMessageIds.add(msgId);
+          if (processedMessageIds.size > 1000) {
+            const firstId = processedMessageIds.values().next().value;
+            processedMessageIds.delete(firstId);
+          }
+        }
         const remoteJid = rawMsg.key.remoteJid;
         if (!remoteJid || remoteJid === "status@broadcast") continue;
 
