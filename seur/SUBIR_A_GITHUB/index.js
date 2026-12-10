@@ -54,6 +54,7 @@ const {
 } = require("./pdfcheck");
 const {
   getStripeKey,
+  getPublicBaseUrl,
   parsePriceEur,
   calculateCommission,
   createEscrowCheckoutSession,
@@ -68,6 +69,7 @@ const AUTO_WARN_COOLDOWN_MS = 10 * 60 * 1000;
 const ESCROW_ADMIN_PHONE = cleanPhone(process.env.ESCROW_ADMIN_PHONE || "34694311723");
 const BOT_NAME = (process.env.BOT_NAME || "Masa Universitaria Bot").trim();
 const BOT_LOGO_PATH = path.join(__dirname, "logo.png");
+const BANNER_PAGO_PATH = path.join(__dirname, "banner_pago.jpg");
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
 const AUTH_DIR = path.join(DATA_DIR, "baileys_auth_v7");
 const PORT = Number(process.env.PORT || 3000);
@@ -100,6 +102,22 @@ const server = http.createServer(async (req, res) => {
   if (urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ ok: true, status: botStatus, bot: BOT_NAME, stripeConfigured: Boolean(getStripeKey()) }));
+    return;
+  }
+
+  // Short branded payment link redirect: /p/CS-1 -> full Stripe Checkout URL
+  if (urlPath.startsWith("/p/")) {
+    const escrowId = decodeURIComponent(urlPath.slice(3)).trim().toUpperCase();
+    const escrow = getEscrowById(store, escrowId);
+    if (escrow && escrow.stripeCheckoutUrl && escrow.status === ESCROW_STATUS.TICKET_RECEIVED) {
+      res.writeHead(302, { Location: escrow.stripeCheckoutUrl });
+      res.end();
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(
+      `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${BOT_NAME}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;}</style></head><body><h2>❌ Este enlace de pago ya no está activo o la compra ya fue completada.</h2></body></html>`
+    );
     return;
   }
 
@@ -1173,16 +1191,24 @@ async function handlePrivateMessage(rawMsg) {
       targetEscrow.stripeCheckoutUrl = checkout.url;
       saveStore(store);
 
-      await sendPrivateText(
-        targetEscrow.buyer,
-        [
-          headerLine,
-          formatPdfCheckShort(pdfCheck),
-          `💳 Total a pagar: *${checkout.pricing.totalEur.toFixed(2)} €* (${checkout.pricing.basePriceEur.toFixed(2)} € + 10% comisión)`,
-          `👉 Paga aquí de forma segura:\n${checkout.url}`,
-          `_(Al pagar te enviaré el PDF automáticamente en este chat)_`
-        ].join("\n")
-      );
+      const shortPayUrl = `${getPublicBaseUrl()}/p/${targetEscrow.id}`;
+      const captionLines = [
+        headerLine,
+        pdfCheck.verdict === "SOSPECHOSO" ? formatPdfCheckShort(pdfCheck) : null,
+        `💳 Total: *${checkout.pricing.totalEur.toFixed(2)} €* (${checkout.pricing.basePriceEur.toFixed(2)} € + 10% gestión)`,
+        `👉 Pagar aquí: ${shortPayUrl}`,
+        `_(Recibirás el PDF automáticamente aquí al pagar)_`
+      ].filter(Boolean).join("\n");
+
+      if (fs.existsSync(BANNER_PAGO_PATH)) {
+        await sendPrivateContent(targetEscrow.buyer, {
+          image: fs.readFileSync(BANNER_PAGO_PATH),
+          mimetype: "image/jpeg",
+          caption: captionLines
+        });
+      } else {
+        await sendPrivateText(targetEscrow.buyer, captionLines);
+      }
       return;
     } catch (err) {
       console.error(`Error creando link Stripe (${targetEscrow.id}):`, err.message || err);
