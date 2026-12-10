@@ -344,9 +344,20 @@ async function configureBotProfile() {
 }
 
 function participantToIdentity(p) {
-  return identityFromJid(p.id, {
-    phone: p.phoneNumber ? jidUser(p.phoneNumber) : "",
-    altJid: p.phoneNumber || "",
+  const phoneJid =
+    (p.jid && String(p.jid).endsWith("@s.whatsapp.net") && p.jid) ||
+    (p.phoneNumber && String(p.phoneNumber).endsWith("@s.whatsapp.net") && p.phoneNumber) ||
+    (p.id && String(p.id).endsWith("@s.whatsapp.net") && p.id) ||
+    "";
+  const lidJid =
+    (p.lid && isLidJid(p.lid) && p.lid) ||
+    (p.id && isLidJid(p.id) && p.id) ||
+    "";
+
+  return identityFromJid(phoneJid || p.id, {
+    phone: phoneJid ? jidUser(phoneJid) : (p.phoneNumber ? jidUser(p.phoneNumber) : ""),
+    lid: lidJid,
+    altJid: phoneJid || p.phoneNumber || "",
     name: p.notify || p.name || ""
   });
 }
@@ -430,11 +441,19 @@ function findParticipantInMeta(meta, rawQuery, mentionedJids = []) {
   saveStore(store);
 
   if (mentionedJids.length > 0) {
-    const mentioned = identityFromJid(mentionedJids[0]);
+    const targetMention = mentionedJids[0];
+    const mentioned = identityFromJid(targetMention);
     const match = resolved.find(
-      (p) => matchesUser(p, mentioned) || p.participantJid === mentionedJids[0]
+      (p) =>
+        matchesUser(p, mentioned) ||
+        p.participantJid === targetMention ||
+        (p.lid && p.lid === targetMention) ||
+        (p.rawId && p.rawId === targetMention)
     );
-    return match ? { status: "found", participant: match } : { status: "not_found" };
+    if (match) return { status: "found", participant: match };
+    // Fallback: use the mentioned JID directly if WhatsApp didn't list it in participants
+    if (mentioned.key) return { status: "found", participant: { ...mentioned, participantJid: targetMention } };
+    return { status: "not_found" };
   }
 
   const queryDigits = cleanPhone(rawQuery);
@@ -939,10 +958,25 @@ async function handleGroupMessage(rawMsg) {
   if (!body) return;
 
   const participantJid = rawMsg.key.participant || "";
-  const participantMeta = (meta.participants || []).find((p) => p.id === participantJid);
-  const sender = identityFromJid(participantJid, {
-    phone: participantMeta && participantMeta.phoneNumber ? jidUser(participantMeta.phoneNumber) : "",
-    altJid: rawMsg.key.participantAlt || (participantMeta && participantMeta.phoneNumber) || "",
+  const participantMeta = (meta.participants || []).find(
+    (p) => p.id === participantJid || p.jid === participantJid || p.lid === participantJid
+  );
+  const metaPhoneJid = participantMeta
+    ? ((participantMeta.jid && String(participantMeta.jid).endsWith("@s.whatsapp.net") && participantMeta.jid) ||
+       (participantMeta.phoneNumber && String(participantMeta.phoneNumber).endsWith("@s.whatsapp.net") && participantMeta.phoneNumber) ||
+       (participantMeta.id && String(participantMeta.id).endsWith("@s.whatsapp.net") && participantMeta.id) ||
+       "")
+    : "";
+  const metaLidJid = participantMeta
+    ? ((participantMeta.lid && isLidJid(participantMeta.lid) && participantMeta.lid) ||
+       (participantMeta.id && isLidJid(participantMeta.id) && participantMeta.id) ||
+       "")
+    : "";
+
+  const sender = identityFromJid(metaPhoneJid || participantJid, {
+    phone: metaPhoneJid ? jidUser(metaPhoneJid) : "",
+    lid: metaLidJid,
+    altJid: rawMsg.key.participantAlt || metaPhoneJid || "",
     name: rawMsg.pushName || ""
   });
 
@@ -1025,6 +1059,7 @@ async function handleGroupMessage(rawMsg) {
     }
 
     const sellerJid = getPrivateJid(seller);
+    console.log(`[COMPRA] comprador=${sender.key} (${getPrivateJid(sender)}) vendedor=${seller.key} (${sellerJid}) lid=${seller.lid}`);
     if (!sellerJid) {
       await replyPrivately(rawMsg, sender, "❌ No pude abrir privado con el vendedor.");
       return;
