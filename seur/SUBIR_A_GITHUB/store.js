@@ -294,7 +294,7 @@ function findDuplicateTicket(store, fingerprint) {
 
 function unlockMemberGreeting(store, userIdentity) {
   if (!store || !store.groups || !userIdentity) return [];
-  const unlockedGroups = [];
+  const unlocked = [];
 
   for (const [groupId, group] of Object.entries(store.groups)) {
     if (!group || !group.members) continue;
@@ -311,12 +311,20 @@ function unlockMemberGreeting(store, userIdentity) {
         if (userIdentity.phone && !rawMember.phone) rawMember.phone = userIdentity.phone;
         if (userIdentity.lid && !rawMember.lid) rawMember.lid = userIdentity.lid;
         if (userIdentity.name && !rawMember.name) rawMember.name = userIdentity.name;
-        unlockedGroups.push(group.name || groupId);
+
+        const welcomeMsg = rawMember.welcomeMsg || null;
+        delete rawMember.welcomeMsg;
+
+        unlocked.push({
+          groupId,
+          groupName: group.name || groupId,
+          welcomeMsg
+        });
       }
     }
   }
 
-  return unlockedGroups;
+  return unlocked;
 }
 
 function registerUsedTicket(store, fingerprint, info = {}) {

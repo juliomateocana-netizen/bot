@@ -1002,13 +1002,31 @@ async function handlePrivateMessage(rawMsg) {
 
   // 0) Unlock new group member when they say "hola" privately to the bot
   if (body && /\bhola+\b/i.test(body)) {
-    const unlockedGroups = unlockMemberGreeting(store, sender);
-    if (unlockedGroups.length > 0) {
+    const unlockedList = unlockMemberGreeting(store, sender);
+    if (unlockedList.length > 0) {
       saveStore(store);
+
+      // Edit the group welcome message in place to "✅ ¡Bienvenido/a @user!"
+      for (const item of unlockedList) {
+        if (item.welcomeMsg && item.welcomeMsg.key) {
+          try {
+            const mentionJid = item.welcomeMsg.mentionJid || sender.rawId;
+            await sock.sendMessage(item.groupId, {
+              text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
+              mentions: mentionJid ? [mentionJid] : [],
+              edit: item.welcomeMsg.key
+            });
+          } catch (err) {
+            console.error("No se pudo editar el mensaje de bienvenida:", err.message || err);
+          }
+        }
+      }
+
+      const groupNames = unlockedList.map((u) => u.groupName).join(", ");
       await sendText(
         senderJid,
         [
-          `✅ *¡Verificado/a!* Ya puedes escribir en *${unlockedGroups.join(", ")}*.`,
+          `✅ *¡Verificado/a!* Ya puedes escribir en *${groupNames}*.`,
           "",
           `🛡️ *¿Qué hace este bot?*`,
           `Hacemos de *intermediario seguro* para comprar y vender entradas sin estafas:`,
@@ -1421,7 +1439,7 @@ async function handleGroupMessage(rawMsg) {
     return;
   }
 
-  // Non-command group messages -> Matchmaker (compro <-> vendo) + Auto anti-scam
+  // Non-command group messages -> Matchmaker (compro <-> vendo) only (no public risk warnings in group)
   if (!body.startsWith("!")) {
     const groupObj = ensureGroup(store, groupId, groupName);
     const tradeIntent = classifyTradeIntent(body);
@@ -1448,43 +1466,6 @@ async function handleGroupMessage(rawMsg) {
           }
         }
       }
-    }
-
-    if (!AUTO_ANTI_SCAM || !senderRecord || senderRecord.verified) return;
-
-    const msgCheck = detectSuspiciousMessage(body);
-    if (!msgCheck.isSelling && !msgCheck.hasScamKeywords && !msgCheck.hasSuspiciousLink) return;
-
-    const warnKey = `${groupId}:${sender.key}`;
-    const lastWarn = lastAutoWarnByUser.get(warnKey) || 0;
-    if (Date.now() - lastWarn < AUTO_WARN_COOLDOWN_MS) return;
-
-    const contactInfo = await fetchContactProfileInfo(sender.rawId);
-    const analysis = analyzeMember({
-      memberRecord: senderRecord,
-      participant: sender,
-      contactInfo,
-      defaultCountryCode: DEFAULT_COUNTRY_CODE
-    });
-
-    const shouldWarn =
-      analysis.level === "CRÍTICO" ||
-      analysis.level === "ALTO" ||
-      msgCheck.hasScamKeywords ||
-      msgCheck.hasSuspiciousLink ||
-      (msgCheck.isSelling && analysis.isFreshAccountSuspect);
-
-    if (shouldWarn) {
-      lastAutoWarnByUser.set(warnKey, Date.now());
-      senderRecord.scamWarnings = (senderRecord.scamWarnings || 0) + 1;
-      saveStore(store);
-
-      const reasons = [...msgCheck.matchedReasons, ...analysis.flags].slice(0, 3).join(" · ");
-      await sendText(
-        groupId,
-        `⚠️ *Ojo (${analysis.emoji} Riesgo ${analysis.level}):* ${reasons}\nUsa \`!compra @user\` para comprar con verificación PDF.`,
-        rawMsg
-      );
     }
     return;
   }
@@ -2028,10 +2009,16 @@ async function startBot() {
           if (memberRecord && memberRecord.verifiedGreeting === false) {
             const botPhone = getBotPhoneDigits();
             const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=Hola` : "";
-            await sock.sendMessage(groupId, {
+            const sentWelcome = await sock.sendMessage(groupId, {
               text: `👋 ¡Bienvenido/a @${jidUser(pJid)}!\n🔒 Para poder escribir en el grupo, envíame primero *Hola* por privado.${waLink}`,
               mentions: [pJid]
             });
+            if (sentWelcome && sentWelcome.key) {
+              memberRecord.welcomeMsg = {
+                key: sentWelcome.key,
+                mentionJid: pJid
+              };
+            }
           }
 
           if (AUTO_ANTI_SCAM && memberRecord) {
