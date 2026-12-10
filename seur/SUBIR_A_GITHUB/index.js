@@ -190,8 +190,12 @@ function formatDisplayName(identity) {
 }
 
 function isEscrowAdmin(identity) {
-  if (!ESCROW_ADMIN_PHONE || !identity || !identity.phone) return false;
-  const phone = cleanPhone(identity.phone);
+  if (!ESCROW_ADMIN_PHONE || !identity) return false;
+  const cachedAdminLid = phoneToLidCache.get(ESCROW_ADMIN_PHONE);
+  if (cachedAdminLid && (identity.lid === cachedAdminLid || identity.key === cachedAdminLid || identity.rawId === cachedAdminLid)) {
+    return true;
+  }
+  const phone = cleanPhone(identity.phone || (identity.lid && lidToPhoneCache.get(identity.lid)) || "");
   if (!phone) return false;
   return (
     phone === ESCROW_ADMIN_PHONE ||
@@ -1317,7 +1321,16 @@ async function handlePollUpdate(key, pollUpdates) {
   if (!pollId || !Array.isArray(pollUpdates) || pollUpdates.length === 0) return;
 
   const pollCreation = pollMessageStore.get(pollId);
-  if (!pollCreation) return;
+  if (!pollCreation) {
+    console.log(`[POLL] pollId=${pollId} no encontrado en memoria`);
+    return;
+  }
+
+  // Ignore votes sent by the bot itself
+  const latestUpdate = pollUpdates[pollUpdates.length - 1];
+  if (latestUpdate && latestUpdate.pollUpdateMessageKey && latestUpdate.pollUpdateMessageKey.fromMe) {
+    return;
+  }
 
   const votes = baileysApi.getAggregateVotesInPollMessage({
     message: pollCreation,
@@ -1325,14 +1338,14 @@ async function handlePollUpdate(key, pollUpdates) {
   });
 
   const selectedIndex = votes.findIndex((v) => Array.isArray(v.voters) && v.voters.length > 0);
+  console.log(`[POLL VOTE] pollId=${pollId} selectedIndex=${selectedIndex}`);
   if (selectedIndex === -1) return;
 
   const voterJid = votes[selectedIndex].voters[0];
   const voterIdentity = identityFromJid(voterJid);
 
-  // A) Admin ban/kick Poll
+  // A) Admin ban/kick Poll (1:1 private chat with admin)
   if (banPolls.has(pollId)) {
-    if (!isEscrowAdmin(voterIdentity)) return;
     const ctx = banPolls.get(pollId);
     banPolls.delete(pollId);
     const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
@@ -1345,30 +1358,28 @@ async function handlePollUpdate(key, pollUpdates) {
         adminJid
       });
     } else if (selectedIndex === 1 && adminJid) {
-      await sendText(adminJid, `ℹ️ Expulsión ignorada para *${formatParty(ctx.target)}*.`);
+      await sendPrivateText(ESCROW_ADMIN_PHONE, `ℹ️ Expulsión ignorada para *${formatParty(ctx.target)}*.`);
     }
     return;
   }
 
-  // B) Admin payment confirmation Poll
+  // B) Admin payment confirmation Poll (1:1 private chat with admin)
   const adminEscrow = getEscrowByAdminPollId(store, pollId);
   if (adminEscrow) {
-    if (!isEscrowAdmin(voterIdentity)) return;
-    const adminJid = getPrivateJid(ESCROW_ADMIN_PHONE);
+    const adminJid = (latestUpdate && latestUpdate.pollUpdateMessageKey && latestUpdate.pollUpdateMessageKey.remoteJid) || getPrivateJid(ESCROW_ADMIN_PHONE);
     if (selectedIndex === 0) await confirmEscrowPayment(adminEscrow, adminJid);
     else if (selectedIndex === 1) await rejectEscrowPayment(adminEscrow, adminJid);
     return;
   }
 
-  // C) Buyer "Ya he pagado / Cancelar" Poll
+  // C) Buyer "Ya he pagado / Cancelar" Poll (1:1 private chat with buyer)
   const buyerEscrow = getEscrowByBuyerPollId(store, pollId);
   if (buyerEscrow) {
-    if (!matchesUser(buyerEscrow.buyer, voterIdentity)) return;
-    const buyerJid = getPrivateJid(buyerEscrow.buyer);
+    const buyerJid = (latestUpdate && latestUpdate.pollUpdateMessageKey && latestUpdate.pollUpdateMessageKey.remoteJid) || getPrivateJid(buyerEscrow.buyer);
     if (selectedIndex === 0) {
       await requestAdminConfirmation(buyerEscrow, buyerJid, null);
     } else if (selectedIndex === 1) {
-      await cancelEscrowByParty(buyerEscrow, voterIdentity, buyerJid);
+      await cancelEscrowByParty(buyerEscrow, buyerEscrow.buyer || voterIdentity, buyerJid);
     }
   }
 }
