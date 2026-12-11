@@ -605,6 +605,87 @@ function formatDuration(ms) {
   return `${parts.slice(0, -1).join(", ")} y ${parts[parts.length - 1]}`;
 }
 
+function identityMatchesProfile(a, b) {
+  if (!a || !b) return false;
+  if (a.key && b.key && a.key === b.key) return true;
+  if (a.lid && b.lid && a.lid === b.lid) return true;
+  const pA = cleanPhone(a.phone || "");
+  const pB = cleanPhone(b.phone || "");
+  if (pA && pB) {
+    if (pA === pB) return true;
+    if (pA.length >= 9 && pB.length >= 9 && (pA.endsWith(pB) || pB.endsWith(pA))) return true;
+  }
+  return false;
+}
+
+function recordCompletedTrade(store, escrow) {
+  if (!store || !escrow || escrow.statsRecorded) return false;
+  const qty = Math.max(1, Number(escrow.quantity) || 1);
+  const now = escrow.completedAt || Date.now();
+
+  if (escrow.buyer && (escrow.buyer.key || escrow.buyer.phone || escrow.buyer.lid)) {
+    const buyerId = {
+      key: escrow.buyer.key || escrow.buyer.phone || escrow.buyer.lid,
+      phone: cleanPhone(escrow.buyer.phone || ""),
+      lid: escrow.buyer.lid || "",
+      name: escrow.buyer.name || ""
+    };
+    const buyerProfile = updateUserProfile(store, buyerId, {});
+    if (buyerProfile) {
+      buyerProfile.purchasesCount = (Number(buyerProfile.purchasesCount) || 0) + 1;
+      buyerProfile.ticketsBought = (Number(buyerProfile.ticketsBought) || 0) + qty;
+      buyerProfile.lastPurchaseAt = now;
+    }
+  }
+
+  if (escrow.seller && (escrow.seller.key || escrow.seller.phone || escrow.seller.lid)) {
+    const sellerId = {
+      key: escrow.seller.key || escrow.seller.phone || escrow.seller.lid,
+      phone: cleanPhone(escrow.seller.phone || ""),
+      lid: escrow.seller.lid || "",
+      name: escrow.seller.name || ""
+    };
+    const sellerProfile = updateUserProfile(store, sellerId, {});
+    if (sellerProfile) {
+      sellerProfile.salesCount = (Number(sellerProfile.salesCount) || 0) + 1;
+      sellerProfile.ticketsSold = (Number(sellerProfile.ticketsSold) || 0) + qty;
+      sellerProfile.lastSaleAt = now;
+    }
+  }
+
+  escrow.statsRecorded = true;
+  return true;
+}
+
+function syncHistoricalTradeStats(store) {
+  if (!store || !store.escrows || typeof store.escrows !== "object") return 0;
+  let updated = 0;
+  for (const escrow of Object.values(store.escrows)) {
+    if (!escrow || escrow.status !== "COMPLETED" || escrow.statsRecorded) continue;
+    if (recordCompletedTrade(store, escrow)) {
+      updated++;
+    }
+  }
+  return updated;
+}
+
+function getUserTradeStats(store, userIdentity) {
+  const result = { purchases: 0, sales: 0, ticketsBought: 0, ticketsSold: 0 };
+  if (!store || !userIdentity) return result;
+
+  const profiles = ensureUserProfiles(store);
+  for (const profile of Object.values(profiles)) {
+    if (!profile) continue;
+    if (identityMatchesProfile(userIdentity, profile)) {
+      result.purchases += Number(profile.purchasesCount) || 0;
+      result.sales += Number(profile.salesCount) || 0;
+      result.ticketsBought += Number(profile.ticketsBought) || 0;
+      result.ticketsSold += Number(profile.ticketsSold) || 0;
+    }
+  }
+  return result;
+}
+
 function formatDate(timestamp) {
   const date = new Date(timestamp);
   const day = String(date.getDate()).padStart(2, "0");
@@ -636,6 +717,9 @@ module.exports = {
   unlockAllPendingGreetings,
   updateUserProfile,
   findUserProfile,
+  recordCompletedTrade,
+  syncHistoricalTradeStats,
+  getUserTradeStats,
   setMemberVerified,
   recordInvite,
   getInviteCount,

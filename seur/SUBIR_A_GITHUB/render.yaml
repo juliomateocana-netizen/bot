@@ -17,6 +17,12 @@ services:
         value: "3"
       - key: GROUP_NAME
         value: ""
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ADMIN_USERNAME
+        value: nebyzzz
+      - key: TELEGRAM_ADMIN_CHAT_ID
+        sync: false
       # Si añades un Persistent Disk montado en /data, descomenta esto:
       # - key: DATA_DIR
       #   value: /data

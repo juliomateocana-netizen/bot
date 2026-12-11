@@ -28,6 +28,9 @@ const {
   unlockAllPendingGreetings,
   updateUserProfile,
   findUserProfile,
+  recordCompletedTrade,
+  syncHistoricalTradeStats,
+  getUserTradeStats,
   setMemberVerified,
   recordInvite,
   formatDate
@@ -61,6 +64,7 @@ const {
 const {
   analyzeTicketPdf,
   computePdfFingerprint,
+  formatEventDetailsBlock,
   formatPdfCheckShort
 } = require("./pdfcheck");
 const {
@@ -77,6 +81,7 @@ const {
   findInterestedBuyers,
   formatInterestedBuyersDm
 } = require("./matchmaker");
+const { createTelegramBridge } = require("./telegram");
 
 const GROUP_NAME_FILTER = (process.env.GROUP_NAME || "").trim().toLowerCase();
 const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS || 3) * 1000;
@@ -84,6 +89,9 @@ const DEFAULT_COUNTRY_CODE = cleanPhone(process.env.DEFAULT_COUNTRY_CODE || "34"
 const AUTO_ANTI_SCAM = (process.env.AUTO_ANTI_SCAM || "true").toLowerCase() !== "false";
 const AUTO_WARN_COOLDOWN_MS = 10 * 60 * 1000;
 const ESCROW_ADMIN_PHONE = cleanPhone(process.env.ESCROW_ADMIN_PHONE || "34694311723");
+const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+const TELEGRAM_ADMIN_USERNAME = (process.env.TELEGRAM_ADMIN_USERNAME || "nebyzzz").trim();
+const TELEGRAM_ADMIN_CHAT_ID = (process.env.TELEGRAM_ADMIN_CHAT_ID || "").trim();
 const BIZUM_NUMBERS = (process.env.BIZUM_NUMBERS || "694 311 723, 711 516 311")
   .split(",")
   .map((s) => s.trim())
@@ -98,6 +106,9 @@ const PORT = Number(process.env.PORT || 3000);
 const FAKE_TICKET_BAN_THRESHOLD = 7;
 
 const store = ensureEscrowStore(loadStore());
+if (syncHistoricalTradeStats(store) > 0) {
+  saveStore(store);
+}
 const lastReplyByUser = new Map();
 const lastAutoWarnByUser = new Map();
 const lastMatchDmByUser = new Map();
@@ -106,6 +117,8 @@ const MATCH_DM_COOLDOWN_MS = 2 * 60 * 1000;
 const GREETING_REMIND_COOLDOWN_MS = 60 * 1000;
 const banPolls = new Map(); // pollId -> { groupId, groupName, target }
 const pollMessageStore = new Map(); // pollId -> WAMessage.message
+const pendingCompraWizards = []; // [{ step, groupId, groupName, buyer, seller, quantity, createdAt }]
+const COMPRA_WIZARD_TTL_MS = 15 * 60 * 1000;
 const processedMessageIds = new Set(); // Prevent duplicate command processing
 const lidToPhoneCache = new Map(); // lid -> phone digits
 const phoneToLidCache = new Map(); // phone digits -> lid
@@ -336,13 +349,15 @@ function formatUserIgCard(found, storeObj) {
   const device = profile.device || "No detectado aún";
   const banned = isBlacklisted(storeObj, profile);
 
+  const tradeStats = getUserTradeStats(storeObj, profile);
   const lines = [
     `🔎 *PERFIL DE USUARIO*`,
     `👤 *Nombre:* ${name}`,
     `📱 *Teléfono:* ${phone}`,
     profile.lid ? `🆔 *LID:* ${profile.lid}` : null,
     `📸 *Instagram:* ${ig}`,
-    `💻 *Dispositivo:* ${device}`
+    `💻 *Dispositivo:* ${device}`,
+    `🛒 *Compras:* ${tradeStats.purchases} · 🎟️ *Ventas:* ${tradeStats.sales}`
   ].filter(Boolean);
 
   if (stats) {
@@ -906,9 +921,11 @@ async function sendEscrowFullReport(targetPartyOrJid, escrow) {
   const tickets = loadTicketBuffers(escrow);
   const proof = loadProofBuffer(escrow);
 
+  const eventBlock = formatEventDetailsBlock(escrow.eventInfo || (escrow.pdfCheck && escrow.pdfCheck.eventInfo));
   const lines = [
     `📋 *RESUMEN DE COMPRA ${escrow.id}*`,
     `📌 *Estado:* ${statusLabels[escrow.status] || escrow.status}`,
+    eventBlock || null,
     `🛒 *Comprador:* ${formatParty(escrow.buyer)}`,
     `🎟️ *Vendedor:* ${formatParty(escrow.seller)}`,
     `🎫 *Entradas:* ${qty} (${tickets.length} PDF guardado/s)`,
@@ -954,10 +971,13 @@ async function sendEscrowFullReport(targetPartyOrJid, escrow) {
 async function sendBuyerBizumInstructions(escrow, pdfCheck = null) {
   const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
   const neededQty = escrow.quantity || 1;
+  const eventInfo = escrow.eventInfo || (pdfCheck && pdfCheck.eventInfo) || null;
+  const eventBlock = formatEventDetailsBlock(eventInfo);
+
   const headerLine =
     pdfCheck && pdfCheck.verdict === "SOSPECHOSO"
-      ? `⚠️ *${neededQty > 1 ? `${neededQty} entradas aseguradas` : "Entrada asegurada"} con alertas (${escrow.id})*`
-      : `✅ *${neededQty > 1 ? `${neededQty} entradas aseguradas` : "Entrada asegurada"} (${escrow.id})*`;
+      ? `⚠️ *El vendedor ya mandó ${neededQty > 1 ? `las ${neededQty} entradas` : "la entrada"} con alertas (${escrow.id})*`
+      : `✅ *¡El vendedor ya mandó ${neededQty > 1 ? `las ${neededQty} entradas verificadas` : "la entrada verificada"}! (${escrow.id})*`;
 
   const bizumList = BIZUM_NUMBERS.map((n) => `• *${n}*`).join("\n");
   const totalLine = pricing.totalEur > 0
@@ -966,6 +986,7 @@ async function sendBuyerBizumInstructions(escrow, pdfCheck = null) {
 
   const captionLines = [
     headerLine,
+    eventBlock || null,
     pdfCheck && pdfCheck.verdict === "SOSPECHOSO" ? formatPdfCheckShort(pdfCheck) : null,
     totalLine,
     `📱 Haz Bizum a uno de estos números:\n${bizumList}`,
@@ -1034,6 +1055,7 @@ async function completeEscrowByStripe(escrow, session) {
   escrow.stripePaymentIntent = (session && session.payment_intent) || null;
   escrow.buyerPollMsgId = null;
   escrow.adminPollMsgId = null;
+  recordCompletedTrade(store, escrow);
   saveStore(store);
 
   const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
@@ -1108,6 +1130,7 @@ async function confirmEscrowPayment(escrow, adminJid = "") {
   escrow.status = ESCROW_STATUS.COMPLETED;
   escrow.completedAt = Date.now();
   escrow.adminPollMsgId = null;
+  recordCompletedTrade(store, escrow);
   saveStore(store);
 
   try {
@@ -1199,6 +1222,123 @@ async function enrichIdentityWithLidMapping(identity) {
     }
   } catch (_) {}
   return identity;
+}
+
+function pruneExpiredCompraWizards() {
+  const now = Date.now();
+  for (let i = pendingCompraWizards.length - 1; i >= 0; i--) {
+    if (now - pendingCompraWizards[i].createdAt > COMPRA_WIZARD_TTL_MS) {
+      pendingCompraWizards.splice(i, 1);
+    }
+  }
+}
+
+function setCompraWizard(wizard) {
+  pruneExpiredCompraWizards();
+  for (let i = pendingCompraWizards.length - 1; i >= 0; i--) {
+    if (matchesUser(pendingCompraWizards[i].buyer, wizard.buyer)) {
+      pendingCompraWizards.splice(i, 1);
+    }
+  }
+  pendingCompraWizards.push(wizard);
+}
+
+function findCompraWizard(sender) {
+  pruneExpiredCompraWizards();
+  return pendingCompraWizards.find((w) => matchesUser(w.buyer, sender)) || null;
+}
+
+function removeCompraWizard(wizard) {
+  const idx = pendingCompraWizards.indexOf(wizard);
+  if (idx !== -1) pendingCompraWizards.splice(idx, 1);
+}
+
+async function launchEscrowPurchase({
+  groupId,
+  groupName,
+  buyer,
+  seller,
+  basePriceEur,
+  quantity,
+  unitPriceEur = null,
+  rawGroupMsg = null,
+  buyerPrivateJid = ""
+}) {
+  const sellerJid = getPrivateJid(seller);
+  const pricing = calculateCommission(basePriceEur, 0.1);
+  const qtyLabel = quantity === 1 ? "1 entrada" : `${quantity} entradas`;
+  console.log(`[COMPRA] comprador=${buyer.key} vendedor=${seller.key} (${sellerJid}) qty=${quantity} precio=${pricing.basePriceEur}€ total=${pricing.totalEur}€`);
+
+  const replyBuyer = async (text) => {
+    if (buyerPrivateJid) {
+      await sendText(buyerPrivateJid, text);
+    } else if (rawGroupMsg) {
+      await replyPrivately(rawGroupMsg, buyer, text);
+    } else {
+      await sendPrivateText(buyer, text);
+    }
+  };
+
+  if (!sellerJid) {
+    await replyBuyer("❌ No pude abrir privado con el vendedor.");
+    return null;
+  }
+
+  const escrow = createEscrow(store, {
+    sourceGroupId: groupId,
+    sourceGroupName: groupName,
+    buyer,
+    seller,
+    pricing,
+    quantity
+  });
+  saveStore(store);
+
+  const sellerPrompt = quantity === 1
+    ? `🎟️ *Compra Segura ${escrow.id}* (*1 entrada · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF). _(O escribe \`!cancelar\`)_`
+    : `🎟️ *Compra Segura ${escrow.id}* (*${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere *${qtyLabel}*.\n📄 Adjunta aquí los *${quantity} PDFs originales* uno a uno. _(O escribe \`!cancelar\`)_`;
+
+  let sellerNotifiedPrivately = false;
+  try {
+    await sendPrivateText(seller, sellerPrompt);
+    sellerNotifiedPrivately = true;
+  } catch (err) {
+    console.error("No se pudo abrir privado frío al vendedor:", err.message || err);
+  }
+
+  const priceBreakdown =
+    unitPriceEur !== null && quantity > 1
+      ? `*${quantity} × ${unitPriceEur.toFixed(2)} € = ${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*)`
+      : `*${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*)`;
+
+  if (sellerNotifiedPrivately) {
+    await replyBuyer(
+      `🛡️ *${escrow.id} iniciada* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: ${priceBreakdown}.\n📩 Ya le pedí ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`} al vendedor. Te mandaré los datos del Bizum aquí cuando pasen la verificación.`
+    );
+  } else {
+    const botPhone = getBotPhoneDigits();
+    const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=${escrow.id}` : "";
+    const sellerMentionJid = seller.participantJid || seller.rawId || seller.lid;
+    const mentionTag = sellerMentionJid ? `@${jidUser(sellerMentionJid)}` : formatParty(escrow.seller);
+
+    await sock.sendMessage(
+      groupId,
+      {
+        text: `🛡️ *Compra Segura ${escrow.id} abierta* (${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €)\n${mentionTag}, ábreme privado y mándame ${quantity === 1 ? "el *PDF original*" : `los *${quantity} PDFs originales*`}.${waLink}`,
+        mentions: sellerMentionJid ? [sellerMentionJid] : []
+      },
+      rawGroupMsg ? { quoted: rawGroupMsg } : undefined
+    );
+
+    if (buyerPrivateJid) {
+      await sendText(
+        buyerPrivateJid,
+        `🛡️ *${escrow.id} abierta* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: ${priceBreakdown}.\n📩 He avisado al vendedor en el grupo para que me envíe ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`}.`
+      );
+    }
+  }
+
+  return escrow;
 }
 
 async function handlePrivateMessage(rawMsg) {
@@ -1467,6 +1607,80 @@ async function handlePrivateMessage(rawMsg) {
     }
   }
 
+  // 1b) Guided private !compra wizard (ASK_QUANTITY -> ASK_UNIT_PRICE -> launch escrow)
+  const activeWizard = findCompraWizard(sender);
+  if (activeWizard && body) {
+    const cleanLower = body.trim().toLowerCase();
+    if ((first === "!cancelar" || cleanLower === "cancelar") && !maybeId) {
+      removeCompraWizard(activeWizard);
+      await sendText(senderJid, "❌ Compra guiada cancelada.");
+      return;
+    }
+
+    if (activeWizard.step === "ASK_QUANTITY" && !body.startsWith("!")) {
+      const qtyMatch = body.match(/^\s*(\d{1,2})\b/);
+      const parsedQty = qtyMatch ? Number(qtyMatch[1]) : NaN;
+      if (!Number.isInteger(parsedQty) || parsedQty < 1 || parsedQty > 20) {
+        await sendText(
+          senderJid,
+          "❗ Responde con un número entero entre *1* y *20* indicando cuántas entradas vas a comprar (ej: `1` o `2`).\n_(O escribe `!cancelar` para cancelar)_"
+        );
+        return;
+      }
+
+      activeWizard.quantity = parsedQty;
+      activeWizard.step = "ASK_UNIT_PRICE";
+      activeWizard.createdAt = Date.now();
+
+      if (parsedQty === 1) {
+        await sendText(
+          senderJid,
+          `💶 Perfecto (*1 entrada*).\n¿A cuánto habéis acordado *la entrada* (en euros)?\n_(Ejemplo: \`20\` o \`25.50\`)_`
+        );
+      } else {
+        await sendText(
+          senderJid,
+          `💶 Perfecto (*${parsedQty} entradas*).\n¿A cuánto habéis acordado *cada entrada* (precio de 1 entrada en euros)?\n_(Ejemplo: \`20\`. Yo multiplicaré por ${parsedQty} automáticamente)_`
+        );
+      }
+      return;
+    }
+
+    if (activeWizard.step === "ASK_UNIT_PRICE" && !body.startsWith("!")) {
+      let unitPriceEur = parsePriceEur(body);
+      if (unitPriceEur === null) {
+        const numMatch = body.match(/(\d+(?:[.,]\d{1,2})?)/);
+        if (numMatch) {
+          unitPriceEur = parsePriceEur(numMatch[1]);
+        }
+      }
+
+      if (unitPriceEur === null) {
+        await sendText(
+          senderJid,
+          "❗ Indica el precio de *1 entrada* en euros (ej: `20` o `25.50`).\n_(O escribe `!cancelar` para cancelar)_"
+        );
+        return;
+      }
+
+      const totalBasePriceEur = Math.round(unitPriceEur * activeWizard.quantity * 100) / 100;
+      const wizardCopy = { ...activeWizard };
+      removeCompraWizard(activeWizard);
+
+      await launchEscrowPurchase({
+        groupId: wizardCopy.groupId,
+        groupName: wizardCopy.groupName,
+        buyer: sender,
+        seller: wizardCopy.seller,
+        basePriceEur: totalBasePriceEur,
+        quantity: wizardCopy.quantity,
+        unitPriceEur,
+        buyerPrivateJid: senderJid
+      });
+      return;
+    }
+  }
+
   // 2) !estado
   if (first === "!estado") {
     const active = getActiveEscrowsForUser(store, sender);
@@ -1691,6 +1905,9 @@ async function handlePrivateMessage(rawMsg) {
     filename: mediaPart.fileName || `entrada_${targetEscrow.id}.pdf`
   });
   targetEscrow.pdfCheck = pdfCheck;
+  if (pdfCheck.eventInfo && (pdfCheck.eventInfo.eventName || pdfCheck.eventInfo.eventDate || pdfCheck.eventInfo.eventLocation)) {
+    targetEscrow.eventInfo = pdfCheck.eventInfo;
+  }
 
   const neededQty = targetEscrow.quantity || 1;
   const receivedQty = Array.isArray(targetEscrow.tickets) ? targetEscrow.tickets.length : 1;
@@ -1868,7 +2085,7 @@ async function handleGroupMessage(rawMsg) {
   const command = parts[0].toLowerCase();
   const args = parts.slice(1).join(" ").trim();
 
-  const supportedCommands = ["!help", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify", "!ig", "!id"];
+  const supportedCommands = ["!help", "!yo", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify", "!ig", "!id"];
   if (!supportedCommands.includes(command)) return;
 
   const cooldownKey = `${groupId}:${sender.key}`;
@@ -1886,12 +2103,40 @@ async function handleGroupMessage(rawMsg) {
       sender,
       [
         `🎟️ *${groupName}* — Comandos:`,
-        `• *!compra @vendedor <precio> [cantidad]* — Compra segura con PDF + Bizum`,
+        `• *!compra @vendedor* — Compra segura guiada por privado`,
+        `• *!compra @vendedor <precio> [cantidad]* — Compra segura directa`,
+        `• *!yo* — Ver cuántas compras y ventas completadas llevas`,
         `• *!sospechosos* — Ver cuentas con alertas o reportes`,
         `• *!reportar @user motivo* — Reportar a un posible estafador`,
         `• *!help* — Ver esta lista`,
         `_(Admins: !fiable / !limpiar / !verify @todos)_`
       ].join("\n")
+    );
+    return;
+  }
+
+  // 0a. !yo -> replies publicly in the group with the user's completed purchases & sales
+  if (command === "!yo") {
+    const tradeStats = getUserTradeStats(store, sender);
+    const mentionJid = rawMsg.key.participant || sender.rawId || sender.lid || "";
+    const mentionTag = mentionJid ? `@${jidUser(mentionJid)}` : formatDisplayName(sender);
+    const groupObj = ensureGroup(store, groupId, groupName);
+    const memberRec = groupObj.members && groupObj.members[sender.key];
+    const verifiedLine = memberRec && memberRec.verified ? "\n✅ *Vendedor verificado*" : "";
+
+    const msgText = [
+      `📊 *Historial de ${mentionTag}*`,
+      `🛒 Compras realizadas: *${tradeStats.purchases}*`,
+      `🎟️ Ventas realizadas: *${tradeStats.sales}*`
+    ].join("\n") + verifiedLine;
+
+    await sock.sendMessage(
+      groupId,
+      {
+        text: msgText,
+        mentions: mentionJid ? [mentionJid] : []
+      },
+      { quoted: rawMsg }
     );
     return;
   }
@@ -2003,50 +2248,25 @@ async function handleGroupMessage(rawMsg) {
     return;
   }
 
-  // 1. !compra @vendedor <precio> [cantidad]
+  // 1. !compra @vendedor  (guided private wizard)  OR  !compra @vendedor <precio> [cantidad] (direct)
   if (command === "!compra") {
     const argTokens = args.split(/\s+/).filter(Boolean);
     if (!args && mentionedJids.length === 0) {
       await replyPrivately(
         rawMsg,
         sender,
-        "❗ Uso: `!compra @vendedor <precio> [cantidad]`\nEjemplos: `!compra @vendedor 20` o `!compra @vendedor 40 2`"
+        "❗ Uso:\n• `!compra @vendedor` _(te pregunto cantidad y precio por privado)_\n• `!compra @vendedor <precio> [cantidad]` _(ej: `!compra @vendedor 20` o `!compra @vendedor 40 2`)_"
       );
       return;
     }
 
-    // Parse price (required) and optional quantity (defaults to 1)
-    let priceEur = null;
-    let quantity = 1;
     let sellerQuery = "";
-
     const extraTokens = mentionedJids.length > 0
       ? argTokens.filter((t) => !t.startsWith("@"))
       : argTokens.slice(1);
 
     if (mentionedJids.length === 0) {
       sellerQuery = argTokens[0] || "";
-    }
-
-    if (extraTokens.length >= 1) {
-      priceEur = parsePriceEur(extraTokens[0]);
-    }
-    if (extraTokens.length >= 2) {
-      const parsedQty = Number(extraTokens[1]);
-      if (!Number.isInteger(parsedQty) || parsedQty < 1 || parsedQty > 20) {
-        await replyPrivately(rawMsg, sender, "❗ La cantidad de entradas debe ser un número entero entre 1 y 20.");
-        return;
-      }
-      quantity = parsedQty;
-    }
-
-    if (priceEur === null) {
-      await replyPrivately(
-        rawMsg,
-        sender,
-        "❗ Indica el precio acordado en euros.\nEjemplos: `!compra @vendedor 20` o `!compra @vendedor 40 2`"
-      );
-      return;
     }
 
     const lookup = findParticipantInMeta(meta, sellerQuery, mentionedJids);
@@ -2061,58 +2281,57 @@ async function handleGroupMessage(rawMsg) {
       return;
     }
 
-    const sellerJid = getPrivateJid(seller);
-    const pricing = calculateCommission(priceEur, 0.1);
-    const qtyLabel = quantity === 1 ? "1 entrada" : `${quantity} entradas`;
-    console.log(`[COMPRA] comprador=${sender.key} vendedor=${seller.key} (${sellerJid}) qty=${quantity} precio=${pricing.basePriceEur}€ total=${pricing.totalEur}€`);
-    if (!sellerJid) {
-      await replyPrivately(rawMsg, sender, "❌ No pude abrir privado con el vendedor.");
-      return;
-    }
+    // Mode A: Guided private flow -> "!compra @vendedor" (no price/quantity given)
+    if (extraTokens.length === 0) {
+      setCompraWizard({
+        step: "ASK_QUANTITY",
+        groupId,
+        groupName,
+        buyer: sender,
+        seller,
+        quantity: null,
+        createdAt: Date.now()
+      });
 
-    const escrow = createEscrow(store, {
-      sourceGroupId: groupId,
-      sourceGroupName: groupName,
-      buyer: sender,
-      seller,
-      pricing,
-      quantity
-    });
-    saveStore(store);
-
-    const sellerPrompt = quantity === 1
-      ? `🎟️ *Compra Segura ${escrow.id}* (*1 entrada · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF). _(O escribe \`!cancelar\`)_`
-      : `🎟️ *Compra Segura ${escrow.id}* (*${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere *${qtyLabel}*.\n📄 Adjunta aquí los *${quantity} PDFs originales* uno a uno. _(O escribe \`!cancelar\`)_`;
-
-    let sellerNotifiedPrivately = false;
-    try {
-      await sendPrivateText(seller, sellerPrompt);
-      sellerNotifiedPrivately = true;
-    } catch (err) {
-      console.error("No se pudo abrir privado frío al vendedor:", err.message || err);
-    }
-
-    if (sellerNotifiedPrivately) {
       await replyPrivately(
         rawMsg,
         sender,
-        `🛡️ *${escrow.id} iniciada* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: *${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*).\n📩 Ya le pedí ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`} al vendedor. Te mandaré los datos del Bizum aquí cuando pasen la verificación.`
+        `🎟️ *Compra Segura con ${formatParty(seller)}*\n¿Cuántas entradas le vas a comprar a *${formatParty(seller)}*?\n_(Responde aquí con un número, ej: \`1\` o \`2\`, o escribe \`!cancelar\`)_`
       );
-    } else {
-      const botPhone = getBotPhoneDigits();
-      const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=${escrow.id}` : "";
-      const sellerMentionJid = seller.participantJid || seller.rawId || seller.lid;
-      const mentionTag = sellerMentionJid ? `@${jidUser(sellerMentionJid)}` : formatParty(escrow.seller);
-
-      await sock.sendMessage(
-        groupId,
-        {
-          text: `🛡️ *Compra Segura ${escrow.id} abierta* (${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €)\n${mentionTag}, ábreme privado y mándame ${quantity === 1 ? "el *PDF original*" : `los *${quantity} PDFs originales*`}.${waLink}`,
-          mentions: sellerMentionJid ? [sellerMentionJid] : []
-        },
-        { quoted: rawMsg }
-      );
+      return;
     }
+
+    // Mode B: Direct flow -> "!compra @vendedor <precio> [cantidad]"
+    const priceEur = parsePriceEur(extraTokens[0]);
+    let quantity = 1;
+
+    if (extraTokens.length >= 2) {
+      const parsedQty = Number(extraTokens[1]);
+      if (!Number.isInteger(parsedQty) || parsedQty < 1 || parsedQty > 20) {
+        await replyPrivately(rawMsg, sender, "❗ La cantidad de entradas debe ser un número entero entre 1 y 20.");
+        return;
+      }
+      quantity = parsedQty;
+    }
+
+    if (priceEur === null) {
+      await replyPrivately(
+        rawMsg,
+        sender,
+        "❗ Indica el precio acordado en euros, o pon solo `!compra @vendedor` para hacerlo guiado por privado.\nEjemplos: `!compra @vendedor 20` o `!compra @vendedor 40 2`"
+      );
+      return;
+    }
+
+    await launchEscrowPurchase({
+      groupId,
+      groupName,
+      buyer: sender,
+      seller,
+      basePriceEur: priceEur,
+      quantity,
+      rawGroupMsg: rawMsg
+    });
     return;
   }
 
@@ -2370,6 +2589,7 @@ async function startBot() {
       } catch (_) {}
       console.log("\nEscanea este QR en /qr o desde la terminal:\n");
       qrcode.generate(qr, { small: true });
+      telegramBridge.notifyQr(qr).catch(() => {});
     }
 
     if (connection === "open") {
@@ -2378,6 +2598,7 @@ async function startBot() {
       console.log(`${BOT_NAME} conectado con Baileys (bajo consumo RAM).`);
       console.log(`Admin Compra Segura: +${ESCROW_ADMIN_PHONE}`);
       console.log("Comandos activos: !help, !compra, !sospechosos, !reportar, !fiable, !limpiar, !verify");
+      telegramBridge.notifyConnected(getBotPhoneDigits()).catch(() => {});
       await configureBotProfile();
       await syncAllGroups();
     }
@@ -2390,6 +2611,7 @@ async function startBot() {
       const loggedOut = statusCode === DisconnectReason.loggedOut;
       botStatus = loggedOut ? "logged_out" : "reconnecting";
       console.log(`Conexión cerrada (código ${statusCode}). ${loggedOut ? "Sesión cerrada." : "Reconectando..."}`);
+      telegramBridge.notifyDisconnected({ loggedOut, statusCode }).catch(() => {});
 
       if (loggedOut) {
         try {
@@ -2571,6 +2793,459 @@ async function startBot() {
     }
   });
 }
+
+function findMemberIdentityInStoreByPhone(phoneDigits) {
+  const clean = cleanPhone(phoneDigits);
+  if (!clean) return null;
+  for (const [groupId, group] of Object.entries(store.groups || {})) {
+    if (!group || !group.members) continue;
+    for (const [mKey, m] of Object.entries(group.members)) {
+      if (!m) continue;
+      const mPhone = cleanPhone(m.phone || (/^\d+$/.test(mKey) ? mKey : ""));
+      if (
+        mPhone &&
+        (mPhone === clean ||
+          (clean.length >= 9 && mPhone.length >= 9 && (mPhone.endsWith(clean) || clean.endsWith(mPhone))))
+      ) {
+        return {
+          groupId,
+          groupName: group.name || groupId,
+          identity: {
+            key: mKey,
+            phone: mPhone,
+            lid: m.lid || "",
+            name: m.name || "",
+            rawId: mPhone ? phoneToJid(mPhone) : m.lid || mKey
+          }
+        };
+      }
+    }
+  }
+  const normalizedPhone = clean.length === 9 && DEFAULT_COUNTRY_CODE ? `${DEFAULT_COUNTRY_CODE}${clean}` : clean;
+  return {
+    groupId: "",
+    groupName: "",
+    identity: {
+      key: normalizedPhone,
+      phone: normalizedPhone,
+      lid: "",
+      name: "",
+      rawId: phoneToJid(normalizedPhone)
+    }
+  };
+}
+
+const telegramBridge = createTelegramBridge({
+  token: TELEGRAM_BOT_TOKEN,
+  adminUsername: TELEGRAM_ADMIN_USERNAME,
+  adminChatId: TELEGRAM_ADMIN_CHAT_ID,
+  botName: BOT_NAME,
+  store,
+  saveStore,
+  actions: {
+    getStatus() {
+      const allEscrows = Object.values(store.escrows || {});
+      const openEscrows = allEscrows.filter((e) =>
+        [
+          ESCROW_STATUS.WAITING_TICKET,
+          ESCROW_STATUS.TICKET_RECEIVED,
+          ESCROW_STATUS.WAITING_PROOF,
+          ESCROW_STATUS.WAITING_ADMIN_CONFIRM
+        ].includes(e.status)
+      );
+      const pendingConfirm = openEscrows.filter((e) => e.status === ESCROW_STATUS.WAITING_ADMIN_CONFIRM);
+      return {
+        botStatus,
+        botPhone: getBotPhoneDigits(),
+        groupCount: Object.keys(store.groups || {}).length,
+        openEscrowsCount: openEscrows.length,
+        pendingConfirmCount: pendingConfirm.length,
+        blacklistCount: Object.keys(store.blacklist || {}).length,
+        stripeConfigured: Boolean(getStripeKey()),
+        publicBaseUrl: getPublicBaseUrl()
+      };
+    },
+
+    async reconnectWhatsApp() {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (sock) {
+        try {
+          sock.ev.removeAllListeners();
+          sock.end(new Error("Reconectando por orden de Telegram"));
+        } catch (_) {}
+        sock = null;
+      }
+      botStatus = "reconnecting";
+      await startBot();
+    },
+
+    async unlinkWhatsApp() {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (sock) {
+        try {
+          await sock.logout().catch(() => {});
+        } catch (_) {}
+        try {
+          sock.ev.removeAllListeners();
+          sock.end(new Error("Desvinculado por orden de Telegram"));
+        } catch (_) {}
+        sock = null;
+      }
+      latestQrDataUrl = "";
+      botStatus = "logged_out";
+      try {
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      } catch (_) {}
+      await startBot();
+    },
+
+    listPendingEscrows() {
+      const allOpen = Object.values(store.escrows || {}).filter((e) =>
+        [
+          ESCROW_STATUS.WAITING_ADMIN_CONFIRM,
+          ESCROW_STATUS.WAITING_PROOF,
+          ESCROW_STATUS.TICKET_RECEIVED
+        ].includes(e.status)
+      );
+      if (allOpen.length === 0) {
+        return "✅ No hay ninguna compra pendiente de Bizum ni de confirmación.";
+      }
+      const toConfirm = allOpen.filter((e) => e.status === ESCROW_STATUS.WAITING_ADMIN_CONFIRM);
+      const toPay = allOpen.filter(
+        (e) => e.status === ESCROW_STATUS.TICKET_RECEIVED || e.status === ESCROW_STATUS.WAITING_PROOF
+      );
+      const lines = ["📋 LISTA DE COMPRAS PENDIENTES"];
+      if (toConfirm.length > 0) {
+        lines.push("", `🔍 Por confirmar Bizum (${toConfirm.length}):`);
+        for (const e of toConfirm) {
+          const total = e.pricing ? `${e.pricing.totalEur.toFixed(2)} €` : "-";
+          const sellerAmt = e.pricing ? `${e.pricing.basePriceEur.toFixed(2)} €` : "-";
+          lines.push(`• ${e.id} | 🛒 ${formatParty(e.buyer)} → 🎟️ ${formatParty(e.seller)}\n  💵 Bizum: ${total} (vendedor: ${sellerAmt})`);
+        }
+      }
+      if (toPay.length > 0) {
+        lines.push("", `⏳ Pendientes de enviar Bizum / captura (${toPay.length}):`);
+        for (const e of toPay) {
+          const total = e.pricing ? `${e.pricing.totalEur.toFixed(2)} €` : "-";
+          const sub = e.status === ESCROW_STATUS.WAITING_PROOF ? "falta captura" : "sin pagar";
+          lines.push(`• ${e.id} (${sub}) | 🛒 ${formatParty(e.buyer)} → 🎟️ ${formatParty(e.seller)}\n  💵 Debe enviar: ${total}`);
+        }
+      }
+      lines.push("", "💡 Usa /confirm <CS-X o teléfono> para confirmar manualmente.");
+      return lines.join("\n");
+    },
+
+    async confirmEscrow(query) {
+      if (botStatus !== "ready") {
+        return "⚠️ WhatsApp no está conectado ahora mismo. Vincula el QR primero para entregar el PDF al comprador.";
+      }
+      const openEscrows = Object.values(store.escrows || {})
+        .filter((e) =>
+          [
+            ESCROW_STATUS.WAITING_ADMIN_CONFIRM,
+            ESCROW_STATUS.WAITING_PROOF,
+            ESCROW_STATUS.TICKET_RECEIVED
+          ].includes(e.status)
+        )
+        .sort((a, b) => b.createdAt - a.createdAt);
+
+      let targetEscrow = getEscrowById(store, query);
+      if (!targetEscrow || !openEscrows.includes(targetEscrow)) {
+        const qDigits = cleanPhone(query);
+        const qLower = query.replace(/^@/, "").toLowerCase();
+        targetEscrow = openEscrows.find((e) => {
+          if (qDigits && qDigits.length >= 5 && e.buyer.phone) {
+            if (e.buyer.phone === qDigits || e.buyer.phone.endsWith(qDigits) || qDigits.endsWith(e.buyer.phone)) {
+              return true;
+            }
+          }
+          if (qLower && e.buyer.name && e.buyer.name.toLowerCase().includes(qLower)) return true;
+          return false;
+        });
+      }
+
+      if (!targetEscrow) {
+        return `❌ No encuentro ninguna compra pendiente para "${query}". Usa /list para verlas.`;
+      }
+
+      targetEscrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
+      const ok = await confirmEscrowPayment(targetEscrow, "");
+      if (!ok) {
+        return `❌ No se pudo confirmar ${targetEscrow.id} (comprueba que el PDF exista y que WhatsApp esté conectado).`;
+      }
+      const pricing = targetEscrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+      const payoutNote = pricing.basePriceEur > 0
+        ? `\n📤 Recuerda enviar ${pricing.basePriceEur.toFixed(2)} € a ${formatParty(targetEscrow.seller)} (tu 10%: ${pricing.feeEur.toFixed(2)} €).`
+        : "";
+      return `✅ ${targetEscrow.id} confirmada y PDF entregado al comprador por WhatsApp.${payoutNote}`;
+    },
+
+    async rejectEscrow(code) {
+      const targetEscrow = getEscrowById(store, code);
+      if (!targetEscrow) {
+        return `❌ No existe ninguna compra con código "${code}".`;
+      }
+      if (targetEscrow.status !== ESCROW_STATUS.WAITING_ADMIN_CONFIRM) {
+        return `❗ La compra ${targetEscrow.id} no está esperando confirmación (estado: ${targetEscrow.status}).`;
+      }
+      await rejectEscrowPayment(targetEscrow, "");
+      return `❌ ${targetEscrow.id} rechazada. Se avisó al comprador por WhatsApp.`;
+    },
+
+    async cancelEscrow(code) {
+      const targetEscrow = getEscrowById(store, code);
+      if (!targetEscrow) {
+        return `❌ No existe ninguna compra con código "${code}".`;
+      }
+      if ([ESCROW_STATUS.COMPLETED, ESCROW_STATUS.CANCELLED].includes(targetEscrow.status)) {
+        return `ℹ️ La compra ${targetEscrow.id} ya estaba finalizada (${targetEscrow.status}).`;
+      }
+      const adminIdentity = { key: ESCROW_ADMIN_PHONE, phone: ESCROW_ADMIN_PHONE, name: "Admin (Telegram)" };
+      await cancelEscrowByParty(targetEscrow, adminIdentity, "");
+      return `❌ Compra ${targetEscrow.id} cancelada correctamente.`;
+    },
+
+    async getEscrowReport(code) {
+      const escrow = getEscrowById(store, code);
+      if (!escrow) return null;
+      const statusLabels = {
+        WAITING_TICKET: "⏳ Esperando PDF del vendedor",
+        TICKET_RECEIVED: "🎟️ PDF recibido — Esperando Bizum",
+        WAITING_PROOF: "📸 Esperando captura de Bizum",
+        WAITING_ADMIN_CONFIRM: "🔍 Pendiente de confirmar Bizum",
+        COMPLETED: "✅ Completada",
+        CANCELLED: "❌ Cancelada"
+      };
+      const qty = escrow.quantity || 1;
+      const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+      const tickets = loadTicketBuffers(escrow);
+      const proof = loadProofBuffer(escrow);
+      const eventBlock = formatEventDetailsBlock(escrow.eventInfo || (escrow.pdfCheck && escrow.pdfCheck.eventInfo));
+      const lines = [
+        `📋 RESUMEN DE COMPRA ${escrow.id}`,
+        `📌 Estado: ${statusLabels[escrow.status] || escrow.status}`,
+        eventBlock ? eventBlock.replace(/\*/g, "") : null,
+        `🛒 Comprador: ${formatParty(escrow.buyer)}`,
+        `🎟️ Vendedor: ${formatParty(escrow.seller)}`,
+        `🎫 Entradas: ${qty} (${tickets.length} PDF guardado/s)`,
+        pricing.totalEur > 0
+          ? `💶 Importe: ${pricing.totalEur.toFixed(2)} € (Vendedor: ${pricing.basePriceEur.toFixed(2)} € · Tu 10%: ${pricing.feeEur.toFixed(2)} €)`
+          : null,
+        escrow.pdfCheck ? formatPdfCheckShort(escrow.pdfCheck).replace(/\*/g, "") : null,
+        `📅 Creada: ${formatDate(escrow.createdAt)}`,
+        escrow.completedAt ? `✅ Completada: ${formatDate(escrow.completedAt)}` : null,
+        escrow.cancelledAt ? `❌ Cancelada: ${formatDate(escrow.cancelledAt)}` : null,
+        `📸 Captura Bizum: ${proof ? "Adjunta abajo" : "No enviada"}`
+      ].filter(Boolean);
+      return {
+        escrowId: escrow.id,
+        summaryText: lines.join("\n"),
+        tickets,
+        proof
+      };
+    },
+
+    lookupUserIg(query) {
+      const found = findUserProfile(store, query, null);
+      if (!found) {
+        return `❌ No tengo datos guardados de "${query}".`;
+      }
+      return formatUserIgCard(found, store).replace(/\*/g, "");
+    },
+
+    getSuspiciousReport() {
+      const groups = Object.entries(store.groups || {});
+      if (groups.length === 0) {
+        return "ℹ️ No hay grupos registrados todavía.";
+      }
+      const blocks = groups.map(([gId, g]) =>
+        buildSuspiciousText(gId, g.name || gId).replace(/\*/g, "")
+      );
+      return blocks.join("\n\n");
+    },
+
+    async verifyGreeting(arg) {
+      const lower = String(arg || "").trim().toLowerCase();
+      if (lower === "todos" || lower === "@todos" || lower === "all") {
+        let total = 0;
+        for (const [groupId, group] of Object.entries(store.groups || {})) {
+          const unlocked = unlockAllPendingGreetings(store, groupId);
+          total += unlocked.length;
+          if (sock && botStatus === "ready") {
+            for (const item of unlocked) {
+              if (item.welcomeMsg && item.welcomeMsg.key) {
+                try {
+                  const mentionJid = item.welcomeMsg.mentionJid || (item.phone ? phoneToJid(item.phone) : item.lid);
+                  await sock.sendMessage(groupId, {
+                    text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
+                    mentions: mentionJid ? [mentionJid] : [],
+                    edit: item.welcomeMsg.key
+                  });
+                } catch (_) {}
+              }
+            }
+          }
+        }
+        saveStore(store);
+        return total > 0
+          ? `✅ Verificados ${total} miembro(s) pendientes en todos los grupos.`
+          : "ℹ️ No había ningún miembro pendiente de verificar.";
+      }
+
+      const match = findMemberIdentityInStoreByPhone(arg);
+      if (!match) return "❗ Indica un teléfono válido o usa /verify todos.";
+      const unlockedList = unlockMemberGreeting(store, match.identity);
+      saveStore(store);
+      if (sock && botStatus === "ready") {
+        for (const item of unlockedList) {
+          if (item.welcomeMsg && item.welcomeMsg.key) {
+            try {
+              const mentionJid = item.welcomeMsg.mentionJid || match.identity.rawId;
+              await sock.sendMessage(item.groupId, {
+                text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
+                mentions: mentionJid ? [mentionJid] : [],
+                edit: item.welcomeMsg.key
+              });
+            } catch (_) {}
+          }
+        }
+      }
+      return unlockedList.length > 0
+        ? `✅ Usuario +${match.identity.phone} verificado en ${unlockedList.length} grupo(s).`
+        : `ℹ️ No había saludo pendiente para +${match.identity.phone}.`;
+    },
+
+    setVerifiedSeller(arg) {
+      const tokens = String(arg || "").trim().split(/\s+/).filter(Boolean);
+      const removeMode = tokens[0] && tokens[0].toLowerCase() === "quitar";
+      const targetPhone = removeMode ? tokens[1] : tokens[0];
+      const match = findMemberIdentityInStoreByPhone(targetPhone);
+      if (!match) return "❗ Uso: /fiable <teléfono> o /fiable quitar <teléfono>";
+
+      const groupEntries = Object.entries(store.groups || {});
+      if (groupEntries.length === 0) return "ℹ️ No hay grupos registrados.";
+
+      for (const [gId, g] of groupEntries) {
+        setMemberVerified(store, gId, g.name || gId, match.identity, !removeMode, ESCROW_ADMIN_PHONE, Date.now());
+      }
+      saveStore(store);
+      return removeMode
+        ? `ℹ️ Verificación de fiable quitada a +${match.identity.phone}.`
+        : `✅ +${match.identity.phone} marcado como vendedor fiable.`;
+    },
+
+    clearUserReports(arg) {
+      const match = findMemberIdentityInStoreByPhone(arg);
+      if (!match) return "❗ Indica un número de teléfono válido.";
+      let totalCleared = 0;
+      for (const gId of Object.keys(store.groups || {})) {
+        totalCleared += clearReports(store, gId, match.identity.key, match.identity.lid);
+      }
+      saveStore(store);
+      return `🧹 Borrados ${totalCleared} reporte(s) de +${match.identity.phone}.`;
+    },
+
+    async banPhone(arg) {
+      const tokens = String(arg || "").trim().split(/\s+/).filter(Boolean);
+      const phoneArg = tokens[0] || "";
+      const reason = tokens.slice(1).join(" ").trim() || "Baneado por administrador desde Telegram";
+      const match = findMemberIdentityInStoreByPhone(phoneArg);
+      if (!match) return "❗ Indica un número de teléfono válido. Ej: /ban 612345678 estafa";
+
+      addToBlacklist(store, match.identity, reason, Date.now());
+      saveStore(store);
+
+      let kickedGroups = 0;
+      if (sock && botStatus === "ready") {
+        for (const gId of Object.keys(store.groups || {})) {
+          try {
+            const meta = await sock.groupMetadata(gId);
+            const targetJids = [];
+            for (const p of meta.participants || []) {
+              const pId = participantToIdentity(p);
+              if (matchesUser(match.identity, pId)) {
+                targetJids.push(p.id);
+              }
+            }
+            if (targetJids.length > 0) {
+              await sock.groupParticipantsUpdate(gId, targetJids, "remove");
+              kickedGroups++;
+            }
+          } catch (_) {}
+        }
+      }
+
+      return kickedGroups > 0
+        ? `🔨 +${match.identity.phone} añadido a la lista negra y expulsado de ${kickedGroups} grupo(s).\nMotivo: ${reason}`
+        : `🔨 +${match.identity.phone} añadido a la lista negra (se auto-expulsará si entra a algún grupo).\nMotivo: ${reason}`;
+    },
+
+    unbanPhone(arg) {
+      const clean = cleanPhone(arg);
+      if (!clean) return "❗ Indica el número a quitar de la lista negra.";
+      if (!store.blacklist || typeof store.blacklist !== "object") {
+        return "ℹ️ La lista negra está vacía.";
+      }
+      let removed = 0;
+      for (const [k, entry] of Object.entries(store.blacklist)) {
+        if (!entry) continue;
+        const ePhone = cleanPhone(entry.phone || k);
+        if (
+          ePhone === clean ||
+          (clean.length >= 9 && ePhone.length >= 9 && (ePhone.endsWith(clean) || clean.endsWith(ePhone)))
+        ) {
+          delete store.blacklist[k];
+          removed++;
+        }
+      }
+      if (removed === 0) {
+        return `❌ No encontré el número +${clean} en la lista negra.`;
+      }
+      saveStore(store);
+      return `✅ Eliminado +${clean} de la lista negra.`;
+    },
+
+    listBlacklist() {
+      const entries = Object.values(store.blacklist || {}).filter(Boolean);
+      if (entries.length === 0) {
+        return "✅ La lista negra está vacía.";
+      }
+      const lines = [`🚫 LISTA NEGRA (${entries.length})`];
+      for (const e of entries) {
+        const who = e.phone ? `+${e.phone}` : e.key;
+        const namePart = e.name ? ` (${e.name})` : "";
+        lines.push(`• ${who}${namePart} — ${e.reason || "Sin motivo"}`);
+      }
+      return lines.join("\n");
+    },
+
+    listGroups() {
+      const entries = Object.entries(store.groups || {});
+      if (entries.length === 0) {
+        return "ℹ️ No hay grupos registrados aún.";
+      }
+      const lines = [`👥 GRUPOS REGISTRADOS (${entries.length})`];
+      for (const [gId, g] of entries) {
+        const memberCount = g && g.members ? Object.keys(g.members).length : 0;
+        const pendingGreeting = g && g.members
+          ? Object.values(g.members).filter((m) => m && m.verifiedGreeting === false).length
+          : 0;
+        lines.push(`• ${g.name || gId} — ${memberCount} miembros${pendingGreeting > 0 ? ` (${pendingGreeting} sin saludo)` : ""}`);
+      }
+      return lines.join("\n");
+    }
+  }
+});
+
+telegramBridge.start().catch((err) => {
+  console.error("Error iniciando Telegram:", err.message || err);
+});
 
 startBot().catch((err) => {
   console.error("Error fatal iniciando el bot:", err);

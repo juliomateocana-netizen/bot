@@ -1,0 +1,703 @@
+const QRCode = require("qrcode");
+
+const TELEGRAM_API_BASE = "https://api.telegram.org";
+
+function escapeHtml(text) {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const parts = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0 || days > 0) parts.push(`${hours}h`);
+  if (mins > 0 || hours > 0 || days > 0) parts.push(`${mins}m`);
+  parts.push(`${secs}s`);
+  return parts.join(" ");
+}
+
+function createTelegramBridge({
+  token,
+  adminUsername = "nebyzzz",
+  adminChatId = "",
+  botName = "Masa Universitaria Bot",
+  store,
+  saveStore,
+  actions
+}) {
+  const cleanToken = String(token || "").trim();
+  const cleanAdminUsername = String(adminUsername || "nebyzzz")
+    .replace(/^@/, "")
+    .trim()
+    .toLowerCase();
+  const envChatId = String(adminChatId || "").trim();
+
+  let pollingActive = false;
+  let pollingOffset = 0;
+  let lastQrRaw = "";
+  let lastQrMessageId = null;
+  let lastQrSentAt = 0;
+  let hadDisconnectOrQr = false;
+  let sentInitialReady = false;
+  const startedAt = Date.now();
+
+  function isConfigured() {
+    return Boolean(cleanToken);
+  }
+
+  function getAdminChatId() {
+    if (envChatId) return envChatId;
+    if (store && store.telegramAdminChatId) return String(store.telegramAdminChatId).trim();
+    return "";
+  }
+
+  function setAdminChatId(chatId) {
+    const idStr = String(chatId || "").trim();
+    if (!idStr) return;
+    if (store && store.telegramAdminChatId !== idStr) {
+      store.telegramAdminChatId = idStr;
+      try {
+        saveStore(store);
+      } catch (err) {
+        console.error("[TELEGRAM] Error guardando telegramAdminChatId:", err.message || err);
+      }
+    }
+  }
+
+  function isAuthorizedUser(msg) {
+    if (!msg) return false;
+    const chatId = msg.chat && msg.chat.id ? String(msg.chat.id) : "";
+    const username = (msg.from && msg.from.username ? String(msg.from.username) : "")
+      .replace(/^@/, "")
+      .trim()
+      .toLowerCase();
+
+    if (envChatId && chatId === envChatId) return true;
+    if (cleanAdminUsername && username && username === cleanAdminUsername) return true;
+    if (!cleanAdminUsername && store && store.telegramAdminChatId && chatId === String(store.telegramAdminChatId)) {
+      return true;
+    }
+    return false;
+  }
+
+  async function tgRequest(method, payload = null, options = {}) {
+    if (!cleanToken) return null;
+    const url = `${TELEGRAM_API_BASE}/bot${cleanToken}/${method}`;
+    const timeoutMs = options.timeoutMs || 25000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const fetchOpts = {
+        method: "POST",
+        signal: controller.signal
+      };
+
+      if (payload instanceof FormData) {
+        fetchOpts.body = payload;
+      } else if (payload) {
+        fetchOpts.headers = { "Content-Type": "application/json" };
+        fetchOpts.body = JSON.stringify(payload);
+      }
+
+      const res = await fetch(url, fetchOpts);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.ok === false) {
+        const desc = (data && data.description) || `HTTP ${res.status}`;
+        const err = new Error(`Telegram ${method}: ${desc}`);
+        err.statusCode = res.status;
+        err.errorCode = data && data.error_code;
+        throw err;
+      }
+      return data.result;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function sendMessage(chatId, htmlText, extra = {}) {
+    const target = String(chatId || getAdminChatId() || "").trim();
+    if (!target || !cleanToken) return null;
+
+    // Telegram max message length is 4096 chars
+    const text = String(htmlText || "");
+    const chunks = [];
+    if (text.length <= 3900) {
+      chunks.push(text);
+    } else {
+      let remaining = text;
+      while (remaining.length > 0) {
+        if (remaining.length <= 3900) {
+          chunks.push(remaining);
+          break;
+        }
+        let splitAt = remaining.lastIndexOf("\n", 3900);
+        if (splitAt < 500) splitAt = 3900;
+        chunks.push(remaining.slice(0, splitAt));
+        remaining = remaining.slice(splitAt).trimStart();
+      }
+    }
+
+    let lastRes = null;
+    for (const chunk of chunks) {
+      try {
+        lastRes = await tgRequest("sendMessage", {
+          chat_id: target,
+          text: chunk,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          ...extra
+        });
+      } catch (err) {
+        // Fallback to plain text if HTML fails for any reason
+        console.error("[TELEGRAM] Error sendMessage HTML, reintentando texto plano:", err.message || err);
+        lastRes = await tgRequest("sendMessage", {
+          chat_id: target,
+          text: chunk.replace(/<[^>]+>/g, ""),
+          disable_web_page_preview: true
+        }).catch(() => null);
+      }
+    }
+    return lastRes;
+  }
+
+  async function sendPhotoBuffer(chatId, buffer, captionHtml = "", filename = "qr.png") {
+    const target = String(chatId || getAdminChatId() || "").trim();
+    if (!target || !cleanToken || !buffer) return null;
+
+    const form = new FormData();
+    form.append("chat_id", target);
+    form.append("photo", new Blob([buffer], { type: "image/png" }), filename);
+    if (captionHtml) {
+      form.append("caption", captionHtml.slice(0, 1020));
+      form.append("parse_mode", "HTML");
+    }
+    return await tgRequest("sendPhoto", form);
+  }
+
+  async function sendDocumentBuffer(chatId, buffer, filename = "archivo.pdf", mimetype = "application/pdf", captionHtml = "") {
+    const target = String(chatId || getAdminChatId() || "").trim();
+    if (!target || !cleanToken || !buffer) return null;
+
+    const form = new FormData();
+    form.append("chat_id", target);
+    form.append("document", new Blob([buffer], { type: mimetype || "application/octet-stream" }), filename);
+    if (captionHtml) {
+      form.append("caption", captionHtml.slice(0, 1020));
+      form.append("parse_mode", "HTML");
+    }
+    return await tgRequest("sendDocument", form);
+  }
+
+  async function deleteMessageSafe(chatId, messageId) {
+    if (!chatId || !messageId || !cleanToken) return;
+    try {
+      await tgRequest("deleteMessage", { chat_id: chatId, message_id: messageId });
+    } catch (_) {}
+  }
+
+  async function sendQrToChat(chatId, qrString, reasonText = "") {
+    const target = String(chatId || getAdminChatId() || "").trim();
+    if (!target || !qrString) return false;
+
+    try {
+      const pngBuffer = await QRCode.toBuffer(qrString, {
+        type: "png",
+        margin: 2,
+        width: 420
+      });
+
+      // Remove previous expired QR message so chat stays clean
+      if (lastQrMessageId && target === getAdminChatId()) {
+        await deleteMessageSafe(target, lastQrMessageId);
+        lastQrMessageId = null;
+      }
+
+      const header = reasonText
+        ? `${escapeHtml(reasonText)}\n\n`
+        : "";
+      const caption =
+        `${header}📱 <b>QR de WhatsApp — ${escapeHtml(botName)}</b>\n` +
+        `Abre WhatsApp → <b>Dispositivos vinculados</b> → <b>Vincular un dispositivo</b> y escanea este código.\n` +
+        `<i>Si caduca antes de escanearlo, te mandaré el siguiente automáticamente.</i>`;
+
+      const sent = await sendPhotoBuffer(target, pngBuffer, caption, "whatsapp-qr.png");
+      if (sent && sent.message_id && target === getAdminChatId()) {
+        lastQrMessageId = sent.message_id;
+      }
+      lastQrSentAt = Date.now();
+      return true;
+    } catch (err) {
+      console.error("[TELEGRAM] Error enviando QR por Telegram:", err.message || err);
+      return false;
+    }
+  }
+
+  function buildHelpMessage() {
+    return [
+      `🛠️ <b>PANEL DE ADMIN — ${escapeHtml(botName)}</b>`,
+      `Solo autorizado para <b>@${escapeHtml(cleanAdminUsername)}</b>.`,
+      ``,
+      `📡 <b>CONEXIÓN WHATSAPP</b>`,
+      `• <code>/estado</code> — Estado del bot, WhatsApp, grupos y compras`,
+      `• <code>/qr</code> — Envía el QR actual si WhatsApp no está vinculado`,
+      `• <code>/reconectar</code> — Reinicia la conexión de WhatsApp sin borrar sesión`,
+      `• <code>/desvincular</code> — Cierra la sesión actual y genera un nuevo QR`,
+      ``,
+      `🎟️ <b>COMPRAS SEGURAS (ESCROW)</b>`,
+      `• <code>/list</code> (o <code>/pendientes</code>) — Ver compras pendientes de pago/confirmación`,
+      `• <code>/confirm &lt;CS-X o teléfono&gt;</code> — Confirmar Bizum y entregar PDF al comprador`,
+      `• <code>/rechazar &lt;CS-X&gt;</code> — Rechazar pago y avisar al comprador`,
+      `• <code>/cancelar &lt;CS-X&gt;</code> — Cancelar una compra activa`,
+      `• <code>/id &lt;CS-X&gt;</code> — Ver informe completo + PDF + captura de Bizum`,
+      ``,
+      `🛡️ <b>MODERACIÓN Y USUARIOS</b>`,
+      `• <code>/ig &lt;teléfono o nombre&gt;</code> — Ficha completa del usuario (IG, compras, alertas)`,
+      `• <code>/sospechosos</code> — Ver usuarios con alertas o reportes`,
+      `• <code>/verify todos</code> o <code>/verify &lt;teléfono&gt;</code> — Desbloquear saludo obligatorio`,
+      `• <code>/fiable &lt;teléfono&gt;</code> — Marcar vendedor como fiable`,
+      `• <code>/fiable quitar &lt;teléfono&gt;</code> — Quitar verificación de fiable`,
+      `• <code>/limpiar &lt;teléfono&gt;</code> — Borrar reportes de un usuario`,
+      `• <code>/ban &lt;teléfono&gt; [motivo]</code> — Expulsar de los grupos y añadir a lista negra`,
+      `• <code>/unban &lt;teléfono&gt;</code> — Quitar teléfono de la lista negra`,
+      `• <code>/blacklist</code> — Ver la lista negra actual`,
+      ``,
+      `⚙️ <b>UTILIDADES</b>`,
+      `• <code>/grupos</code> — Ver grupos activos y número de miembros`,
+      `• <code>/chatid</code> — Ver tu chat_id para fijarlo en Render`,
+      `• <code>/help</code> — Mostrar este menú de comandos`
+    ].join("\n");
+  }
+
+  async function handleCommand(msg) {
+    const chatId = String(msg.chat.id);
+    const rawText = String(msg.text || "").trim();
+    if (!rawText) return;
+
+    if (!isAuthorizedUser(msg)) {
+      await sendMessage(chatId, "🔒 Acceso denegado. Este bot es privado del administrador.");
+      return;
+    }
+
+    // Remember admin's numeric chat_id automatically
+    const wasUnknown = !getAdminChatId();
+    setAdminChatId(chatId);
+
+    const parts = rawText.split(/\s+/);
+    const cmd = parts[0].toLowerCase().replace(/@[\w_]+$/, ""); // strip @botname suffix
+    const args = parts.slice(1).join(" ").trim();
+
+    if (cmd === "/start") {
+      const renderHint = envChatId
+        ? ""
+        : `\n\n💡 <b>Consejo para Render:</b> añade la variable <code>TELEGRAM_ADMIN_CHAT_ID=${escapeHtml(chatId)}</code> en Render → Environment Variables para que te lleguen los QRs automáticamente incluso si Render reinicia sin disco persistente.`;
+
+      await sendMessage(
+        chatId,
+        `👋 <b>¡Hola @${escapeHtml(cleanAdminUsername)}!</b>\n` +
+          `✅ Chat vinculado correctamente (ID: <code>${escapeHtml(chatId)}</code>).\n` +
+          `A partir de ahora te enviaré aquí los códigos QR automáticamente siempre que WhatsApp no esté vinculado o se cierre la sesión.\n\n` +
+          `Escribe <code>/help</code> para ver todos los comandos de administrador.${renderHint}`
+      );
+
+      // If there's already a pending QR right now, send it immediately
+      if (lastQrRaw && actions.getStatus().botStatus === "qr") {
+        await sendQrToChat(chatId, lastQrRaw, "⚠️ WhatsApp está esperando vinculación ahora mismo:");
+      }
+      return;
+    }
+
+    if (wasUnknown && lastQrRaw && actions.getStatus().botStatus === "qr" && cmd !== "/qr") {
+      await sendQrToChat(chatId, lastQrRaw, "⚠️ WhatsApp está esperando vinculación ahora mismo:");
+    }
+
+    if (cmd === "/help" || cmd === "/ayuda" || cmd === "/menu") {
+      await sendMessage(chatId, buildHelpMessage());
+      return;
+    }
+
+    if (cmd === "/chatid") {
+      await sendMessage(
+        chatId,
+        `🆔 Tu Telegram <code>chat_id</code> es: <code>${escapeHtml(chatId)}</code>\n` +
+          `Puedes ponerlo en Render como <code>TELEGRAM_ADMIN_CHAT_ID=${escapeHtml(chatId)}</code>.`
+      );
+      return;
+    }
+
+    if (cmd === "/estado" || cmd === "/status") {
+      const st = actions.getStatus();
+      const statusMap = {
+        ready: "🟢 Conectado",
+        qr: "🟡 Esperando escaneo de QR",
+        reconnecting: "🟠 Reconectando...",
+        logged_out: "🔴 Sesión cerrada (desvinculado)",
+        starting: "⚪ Iniciando..."
+      };
+      const statusLabel = statusMap[st.botStatus] || st.botStatus;
+      const lines = [
+        `📊 <b>ESTADO — ${escapeHtml(botName)}</b>`,
+        `• WhatsApp: <b>${statusLabel}</b>`,
+        st.botPhone ? `• Número bot: <code>+${escapeHtml(st.botPhone)}</code>` : null,
+        `• Grupos registrados: <b>${st.groupCount}</b>`,
+        `• Compras abiertas: <b>${st.openEscrowsCount}</b> (por confirmar: <b>${st.pendingConfirmCount}</b>)`,
+        `• Lista negra: <b>${st.blacklistCount}</b>`,
+        `• Stripe: ${st.stripeConfigured ? "🟢 Configurado" : "⚪ No configurado"}`,
+        `• Uptime: <code>${formatDuration(Date.now() - startedAt)}</code>`,
+        `• URL web QR: ${escapeHtml(st.publicBaseUrl)}/qr`
+      ].filter(Boolean);
+      await sendMessage(chatId, lines.join("\n"));
+      return;
+    }
+
+    if (cmd === "/qr") {
+      const st = actions.getStatus();
+      if (st.botStatus === "ready") {
+        await sendMessage(
+          chatId,
+          `✅ WhatsApp ya está conectado${st.botPhone ? ` (<code>+${escapeHtml(st.botPhone)}</code>)` : ""}.\nSi quieres vincular otra cuenta o forzar un QR nuevo, usa <code>/desvincular</code>.`
+        );
+        return;
+      }
+      if (lastQrRaw) {
+        await sendQrToChat(chatId, lastQrRaw, "📲 Aquí tienes el QR actual:");
+        return;
+      }
+      await sendMessage(chatId, "⏳ Aún no hay un QR generado. Forzando reconexión para obtener uno...");
+      await actions.reconnectWhatsApp();
+      return;
+    }
+
+    if (cmd === "/reconectar") {
+      await sendMessage(chatId, "🔄 Reiniciando conexión de WhatsApp...");
+      await actions.reconnectWhatsApp();
+      return;
+    }
+
+    if (cmd === "/desvincular") {
+      await sendMessage(chatId, "🔌 Cerrando sesión actual de WhatsApp y borrando credenciales para generar un nuevo QR...");
+      await actions.unlinkWhatsApp();
+      return;
+    }
+
+    if (cmd === "/list" || cmd === "/pendientes") {
+      const text = actions.listPendingEscrows();
+      await sendMessage(chatId, escapeHtml(text));
+      return;
+    }
+
+    if (cmd === "/confirm" || cmd === "/confirmar") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/confirm CS-1</code> o <code>/confirm 612345678</code>");
+        return;
+      }
+      const resText = await actions.confirmEscrow(args);
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/rechazar") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/rechazar CS-1</code>");
+        return;
+      }
+      const resText = await actions.rejectEscrow(args);
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/cancelar") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/cancelar CS-1</code>");
+        return;
+      }
+      const resText = await actions.cancelEscrow(args);
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/id") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/id CS-1</code> (o <code>/id 1</code>)");
+        return;
+      }
+      const report = await actions.getEscrowReport(args);
+      if (!report) {
+        await sendMessage(chatId, `❌ No existe ninguna compra con código <b>${escapeHtml(args)}</b>.`);
+        return;
+      }
+      await sendMessage(chatId, escapeHtml(report.summaryText));
+      if (report.proof && report.proof.buffer) {
+        await sendPhotoBuffer(
+          chatId,
+          report.proof.buffer,
+          `📸 Captura de Bizum — <b>${escapeHtml(report.escrowId)}</b>`,
+          `bizum-${report.escrowId}.jpg`
+        );
+      }
+      for (let i = 0; i < (report.tickets || []).length; i++) {
+        const t = report.tickets[i];
+        await sendDocumentBuffer(
+          chatId,
+          t.buffer,
+          t.filename || `entrada-${report.escrowId}-${i + 1}.pdf`,
+          t.mimetype || "application/pdf",
+          `📄 Entrada ${i + 1}/${report.tickets.length} — <b>${escapeHtml(report.escrowId)}</b>`
+        );
+      }
+      return;
+    }
+
+    if (cmd === "/ig") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/ig 612345678</code> o <code>/ig nombre</code>");
+        return;
+      }
+      const resText = actions.lookupUserIg(args);
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/sospechosos") {
+      const resText = actions.getSuspiciousReport();
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/verify") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/verify todos</code> o <code>/verify 612345678</code>");
+        return;
+      }
+      const resText = await actions.verifyGreeting(args);
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/fiable") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/fiable 612345678</code> o <code>/fiable quitar 612345678</code>");
+        return;
+      }
+      const resText = actions.setVerifiedSeller(args);
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/limpiar") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/limpiar 612345678</code>");
+        return;
+      }
+      const resText = actions.clearUserReports(args);
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/ban") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/ban 612345678 [motivo]</code>");
+        return;
+      }
+      const resText = await actions.banPhone(args);
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/unban") {
+      if (!args) {
+        await sendMessage(chatId, "❗ Uso: <code>/unban 612345678</code>");
+        return;
+      }
+      const resText = actions.unbanPhone(args);
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/blacklist") {
+      const resText = actions.listBlacklist();
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    if (cmd === "/grupos") {
+      const resText = actions.listGroups();
+      await sendMessage(chatId, escapeHtml(resText));
+      return;
+    }
+
+    await sendMessage(
+      chatId,
+      `❓ Comando no reconocido: <code>${escapeHtml(cmd)}</code>\nUsa <code>/help</code> para ver todos los comandos de admin.`
+    );
+  }
+
+  async function registerBotCommands() {
+    try {
+      await tgRequest("setMyCommands", {
+        commands: [
+          { command: "help", description: "Ver todos los comandos de admin" },
+          { command: "estado", description: "Estado del bot y WhatsApp" },
+          { command: "qr", description: "Enviar código QR actual de WhatsApp" },
+          { command: "list", description: "Compras pendientes de Bizum/confirmación" },
+          { command: "confirm", description: "Confirmar pago de una compra (CS-X o tel)" },
+          { command: "id", description: "Ver informe, PDF y Bizum de una compra" },
+          { command: "ig", description: "Buscar ficha e Instagram de un usuario" },
+          { command: "sospechosos", description: "Ver cuentas sospechosas o reportadas" },
+          { command: "reconectar", description: "Reiniciar conexión de WhatsApp" },
+          { command: "desvincular", description: "Cerrar sesión de WhatsApp y pedir QR nuevo" }
+        ]
+      });
+    } catch (err) {
+      console.error("[TELEGRAM] No se pudieron registrar los comandos en menú:", err.message || err);
+    }
+  }
+
+  async function pollLoop() {
+    while (pollingActive) {
+      try {
+        const updates = await tgRequest(
+          "getUpdates",
+          {
+            offset: pollingOffset,
+            timeout: 25,
+            allowed_updates: ["message"]
+          },
+          { timeoutMs: 35000 }
+        );
+
+        if (Array.isArray(updates)) {
+          for (const upd of updates) {
+            if (typeof upd.update_id === "number") {
+              pollingOffset = Math.max(pollingOffset, upd.update_id + 1);
+            }
+            if (upd.message && upd.message.text) {
+              try {
+                await handleCommand(upd.message);
+              } catch (err) {
+                console.error("[TELEGRAM] Error procesando comando:", err.message || err);
+                if (upd.message.chat && upd.message.chat.id) {
+                  await sendMessage(
+                    String(upd.message.chat.id),
+                    `❌ Error ejecutando el comando: ${escapeHtml(err.message || String(err))}`
+                  ).catch(() => {});
+                }
+              }
+            }
+          }
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        if (err && err.errorCode === 409) {
+          // Another Render instance is briefly polling during zero-downtime deploy
+          await new Promise((r) => setTimeout(r, 8000));
+        } else if (err && err.name === "AbortError") {
+          await new Promise((r) => setTimeout(r, 1500));
+        } else {
+          console.error("[TELEGRAM] Error en getUpdates:", msg);
+          await new Promise((r) => setTimeout(r, 5000));
+        }
+      }
+    }
+  }
+
+  async function start() {
+    if (!cleanToken) {
+      console.log("[TELEGRAM] TELEGRAM_BOT_TOKEN no configurado. Puente Telegram desactivado.");
+      return;
+    }
+    if (pollingActive) return;
+    pollingActive = true;
+
+    try {
+      const me = await tgRequest("getMe");
+      console.log(
+        `[TELEGRAM] Bot activo: @${me && me.username ? me.username : "bot"} (admin: @${cleanAdminUsername}${getAdminChatId() ? `, chat_id=${getAdminChatId()}` : ", esperando /start"})`
+      );
+      await registerBotCommands();
+    } catch (err) {
+      console.error("[TELEGRAM] Error conectando con Telegram API:", err.message || err);
+    }
+
+    pollLoop().catch((err) => {
+      console.error("[TELEGRAM] Loop detenido inesperadamente:", err.message || err);
+    });
+  }
+
+  async function notifyQr(qrString, reasonText = "") {
+    if (!qrString) return;
+    lastQrRaw = qrString;
+    hadDisconnectOrQr = true;
+
+    if (!cleanToken) return;
+    const chatId = getAdminChatId();
+    if (!chatId) {
+      console.log(
+        `[TELEGRAM] QR disponible, pero aún no conozco el chat_id de @${cleanAdminUsername}. Envía /start al bot de Telegram para recibirlo.`
+      );
+      return;
+    }
+
+    // Avoid sending duplicate identical QR within 5 seconds
+    if (Date.now() - lastQrSentAt < 4000) return;
+    await sendQrToChat(chatId, qrString, reasonText);
+  }
+
+  async function notifyConnected(botPhone = "") {
+    lastQrRaw = "";
+    if (!cleanToken) return;
+    const chatId = getAdminChatId();
+    if (!chatId) return;
+
+    if (lastQrMessageId) {
+      await deleteMessageSafe(chatId, lastQrMessageId);
+      lastQrMessageId = null;
+    }
+
+    if (hadDisconnectOrQr || !sentInitialReady) {
+      sentInitialReady = true;
+      hadDisconnectOrQr = false;
+      await sendMessage(
+        chatId,
+        `✅ <b>WhatsApp conectado correctamente</b>\n` +
+          `🤖 Bot: <b>${escapeHtml(botName)}</b>` +
+          (botPhone ? `\n📱 Número: <code>+${escapeHtml(botPhone)}</code>` : "")
+      );
+    }
+  }
+
+  async function notifyDisconnected({ loggedOut = false, statusCode = 0 } = {}) {
+    if (!cleanToken) return;
+    if (!loggedOut) return;
+
+    hadDisconnectOrQr = true;
+    const chatId = getAdminChatId();
+    if (!chatId) return;
+
+    await sendMessage(
+      chatId,
+      `⚠️ <b>WhatsApp se ha desvinculado</b> (código ${escapeHtml(String(statusCode))}).\n` +
+        `🔄 Generando un nuevo código QR para volver a vincularlo...`
+    );
+  }
+
+  return {
+    isConfigured,
+    start,
+    notifyQr,
+    notifyConnected,
+    notifyDisconnected,
+    sendMessage
+  };
+}
+
+module.exports = {
+  createTelegramBridge
+};
