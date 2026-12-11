@@ -233,6 +233,7 @@ function createTelegramBridge({
         lastQrMessageId = sent.message_id;
       }
       lastQrSentAt = Date.now();
+      console.log(`[TELEGRAM] QR enviado correctamente a chat_id=${target}`);
       return true;
     } catch (err) {
       console.error("[TELEGRAM] Error enviando QR por Telegram:", err.message || err);
@@ -617,6 +618,7 @@ function createTelegramBridge({
     pollingActive = true;
 
     try {
+      await tgRequest("deleteWebhook", { drop_pending_updates: false }).catch(() => {});
       const me = await tgRequest("getMe");
       console.log(
         `[TELEGRAM] Bot activo: @${me && me.username ? me.username : "bot"} (admin: @${cleanAdminUsername}${getAdminChatId() ? `, chat_id=${getAdminChatId()}` : ", esperando /start"})`
@@ -690,6 +692,7 @@ function createTelegramBridge({
 
   return {
     isConfigured,
+    getAdminChatId,
     start,
     notifyQr,
     notifyConnected,

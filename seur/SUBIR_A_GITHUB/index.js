@@ -140,7 +140,16 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ ok: true, status: botStatus, bot: BOT_NAME, stripeConfigured: Boolean(getStripeKey()) }));
+    res.end(
+      JSON.stringify({
+        ok: true,
+        status: botStatus,
+        bot: BOT_NAME,
+        stripeConfigured: Boolean(getStripeKey()),
+        telegramConfigured: Boolean(TELEGRAM_BOT_TOKEN),
+        telegramLinked: Boolean(TELEGRAM_ADMIN_CHAT_ID || (store && store.telegramAdminChatId))
+      })
+    );
     return;
   }
 
@@ -1243,9 +1252,56 @@ function setCompraWizard(wizard) {
   pendingCompraWizards.push(wizard);
 }
 
-function findCompraWizard(sender) {
+function findCompraWizard(sender, senderJid = "", altJid = "") {
   pruneExpiredCompraWizards();
-  return pendingCompraWizards.find((w) => matchesUser(w.buyer, sender)) || null;
+  if (pendingCompraWizards.length === 0) return null;
+
+  const sPhone = cleanPhone((sender && sender.phone) || "");
+  const sLid = (sender && sender.lid) || (isLidJid(senderJid) ? senderJid : "");
+  const sName = String((sender && sender.name) || "").trim().toLowerCase();
+  const sJidUser = jidUser(senderJid);
+  const altJidUser = jidUser(altJid);
+
+  // 1) Exact / strong identity match (key, phone, lid, rawId, buyerChatJid, cache)
+  for (let i = pendingCompraWizards.length - 1; i >= 0; i--) {
+    const w = pendingCompraWizards[i];
+    if (matchesUser(w.buyer, sender)) return w;
+
+    if (w.buyerChatJid) {
+      if (w.buyerChatJid === senderJid || (altJid && w.buyerChatJid === altJid)) return w;
+      const wChatUser = jidUser(w.buyerChatJid);
+      if (wChatUser && (wChatUser === sJidUser || (altJidUser && wChatUser === altJidUser))) return w;
+    }
+
+    const wPhone = cleanPhone((w.buyer && w.buyer.phone) || "");
+    const wLid = (w.buyer && w.buyer.lid) || "";
+
+    if (wPhone && sPhone && (wPhone === sPhone || (wPhone.length >= 9 && sPhone.length >= 9 && (wPhone.endsWith(sPhone) || sPhone.endsWith(wPhone))))) {
+      return w;
+    }
+
+    // Cross-match via lidToPhoneCache
+    if (wLid && sPhone && lidToPhoneCache.get(wLid) === sPhone) return w;
+    if (sLid && wPhone && lidToPhoneCache.get(sLid) === wPhone) return w;
+
+    // Cross-match via group's stored lidToKey
+    const g = w.groupId && store.groups && store.groups[w.groupId];
+    if (g && g.lidToKey) {
+      if (sLid && g.lidToKey[sLid] && g.lidToKey[sLid] === w.buyer.key) return w;
+      if (wLid && g.lidToKey[wLid] && g.lidToKey[wLid] === sender.key) return w;
+    }
+  }
+
+  // 2) Fallback: exact pushName match for a recent wizard (< 15 min) when WhatsApp hides phone/LID linkage
+  if (sName && sName.length >= 2) {
+    for (let i = pendingCompraWizards.length - 1; i >= 0; i--) {
+      const w = pendingCompraWizards[i];
+      const wName = String((w.buyer && w.buyer.name) || "").trim().toLowerCase();
+      if (wName && wName === sName) return w;
+    }
+  }
+
+  return null;
 }
 
 function removeCompraWizard(wizard) {
@@ -1608,8 +1664,9 @@ async function handlePrivateMessage(rawMsg) {
   }
 
   // 1b) Guided private !compra wizard (ASK_QUANTITY -> ASK_UNIT_PRICE -> launch escrow)
-  const activeWizard = findCompraWizard(sender);
+  const activeWizard = findCompraWizard(sender, senderJid, rawMsg.key && rawMsg.key.remoteJidAlt);
   if (activeWizard && body) {
+    console.log(`[WIZARD STEP] step=${activeWizard.step} from=${senderJid} body="${body}"`);
     const cleanLower = body.trim().toLowerCase();
     if ((first === "!cancelar" || cleanLower === "cancelar") && !maybeId) {
       removeCompraWizard(activeWizard);
@@ -1618,8 +1675,13 @@ async function handlePrivateMessage(rawMsg) {
     }
 
     if (activeWizard.step === "ASK_QUANTITY" && !body.startsWith("!")) {
-      const qtyMatch = body.match(/^\s*(\d{1,2})\b/);
-      const parsedQty = qtyMatch ? Number(qtyMatch[1]) : NaN;
+      const wordToNum = { una: 1, uno: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10 };
+      const qtyMatch = body.match(/\b(\d{1,2})\b/);
+      let parsedQty = qtyMatch ? Number(qtyMatch[1]) : NaN;
+      if (Number.isNaN(parsedQty)) {
+        const firstWord = cleanLower.split(/\s+/)[0];
+        if (wordToNum[firstWord]) parsedQty = wordToNum[firstWord];
+      }
       if (!Number.isInteger(parsedQty) || parsedQty < 1 || parsedQty > 20) {
         await sendText(
           senderJid,
@@ -1630,6 +1692,7 @@ async function handlePrivateMessage(rawMsg) {
 
       activeWizard.quantity = parsedQty;
       activeWizard.step = "ASK_UNIT_PRICE";
+      activeWizard.buyerChatJid = senderJid;
       activeWizard.createdAt = Date.now();
 
       if (parsedQty === 1) {
@@ -2283,21 +2346,24 @@ async function handleGroupMessage(rawMsg) {
 
     // Mode A: Guided private flow -> "!compra @vendedor" (no price/quantity given)
     if (extraTokens.length === 0) {
+      const enrichedBuyer = await enrichIdentityWithLidMapping({ ...sender });
+      const sentJid = await replyPrivately(
+        rawMsg,
+        enrichedBuyer,
+        `🎟️ *Compra Segura con ${formatParty(seller)}*\n¿Cuántas entradas le vas a comprar a *${formatParty(seller)}*?\n_(Responde aquí con un número, ej: \`1\` o \`2\`, o escribe \`!cancelar\`)_`
+      );
+
       setCompraWizard({
         step: "ASK_QUANTITY",
         groupId,
         groupName,
-        buyer: sender,
+        buyer: enrichedBuyer,
+        buyerChatJid: sentJid || "",
         seller,
         quantity: null,
         createdAt: Date.now()
       });
-
-      await replyPrivately(
-        rawMsg,
-        sender,
-        `🎟️ *Compra Segura con ${formatParty(seller)}*\n¿Cuántas entradas le vas a comprar a *${formatParty(seller)}*?\n_(Responde aquí con un número, ej: \`1\` o \`2\`, o escribe \`!cancelar\`)_`
-      );
+      console.log(`[WIZARD START] buyer=${enrichedBuyer.key} phone=${enrichedBuyer.phone} lid=${enrichedBuyer.lid} sentJid=${sentJid} seller=${seller.key}`);
       return;
     }
 
