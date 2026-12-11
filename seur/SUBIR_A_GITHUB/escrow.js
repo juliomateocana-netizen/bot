@@ -7,6 +7,7 @@ const TICKETS_DIR = path.join(DATA_DIR, "escrow_tickets");
 const ESCROW_STATUS = {
   WAITING_TICKET: "WAITING_TICKET",
   TICKET_RECEIVED: "TICKET_RECEIVED",
+  WAITING_PROOF: "WAITING_PROOF",
   WAITING_ADMIN_CONFIRM: "WAITING_ADMIN_CONFIRM",
   COMPLETED: "COMPLETED",
   CANCELLED: "CANCELLED"
@@ -89,7 +90,18 @@ function getPendingTicketEscrowsForSeller(store, sellerIdentity) {
 function getPendingPaymentEscrowsForBuyer(store, buyerIdentity) {
   ensureEscrowStore(store);
   return Object.values(store.escrows)
-    .filter((e) => e.status === ESCROW_STATUS.TICKET_RECEIVED && matchesUser(e.buyer, buyerIdentity))
+    .filter(
+      (e) =>
+        (e.status === ESCROW_STATUS.TICKET_RECEIVED || e.status === ESCROW_STATUS.WAITING_PROOF) &&
+        matchesUser(e.buyer, buyerIdentity)
+    )
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+function getPendingProofEscrowsForBuyer(store, buyerIdentity) {
+  ensureEscrowStore(store);
+  return Object.values(store.escrows)
+    .filter((e) => e.status === ESCROW_STATUS.WAITING_PROOF && matchesUser(e.buyer, buyerIdentity))
     .sort((a, b) => b.createdAt - a.createdAt);
 }
 
@@ -98,6 +110,7 @@ function getActiveEscrowsForUser(store, userIdentity) {
   const openStatuses = [
     ESCROW_STATUS.WAITING_TICKET,
     ESCROW_STATUS.TICKET_RECEIVED,
+    ESCROW_STATUS.WAITING_PROOF,
     ESCROW_STATUS.WAITING_ADMIN_CONFIRM
   ];
   return Object.values(store.escrows)
@@ -228,7 +241,8 @@ function formatParty(party) {
 function formatEscrowStatusText(escrow) {
   const labels = {
     WAITING_TICKET: "⏳ Esperando entrada del vendedor",
-    TICKET_RECEIVED: "🎟️ Entrada lista — Esperando pago",
+    TICKET_RECEIVED: "🎟️ Entrada lista — Esperando Bizum",
+    WAITING_PROOF: "📸 Esperando captura del Bizum",
     WAITING_ADMIN_CONFIRM: "🔍 Esperando confirmación del admin",
     COMPLETED: "✅ Completada",
     CANCELLED: "❌ Cancelada"
@@ -246,6 +260,7 @@ module.exports = {
   matchesUser,
   getPendingTicketEscrowsForSeller,
   getPendingPaymentEscrowsForBuyer,
+  getPendingProofEscrowsForBuyer,
   getActiveEscrowsForUser,
   getPendingAdminConfirmEscrows,
   getEscrowByAdminPollId,

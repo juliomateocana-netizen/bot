@@ -327,6 +327,27 @@ function unlockMemberGreeting(store, userIdentity) {
   return unlocked;
 }
 
+function unlockAllPendingGreetings(store, groupId) {
+  if (!store || !store.groups || !store.groups[groupId]) return [];
+  const group = store.groups[groupId];
+  if (!group.members) return [];
+
+  const unlocked = [];
+  for (const [mKey, rawMember] of Object.entries(group.members)) {
+    if (!rawMember || rawMember.verifiedGreeting !== false) continue;
+    rawMember.verifiedGreeting = true;
+    const welcomeMsg = rawMember.welcomeMsg || null;
+    delete rawMember.welcomeMsg;
+    unlocked.push({
+      key: mKey,
+      phone: rawMember.phone || "",
+      lid: rawMember.lid || "",
+      welcomeMsg
+    });
+  }
+  return unlocked;
+}
+
 function registerUsedTicket(store, fingerprint, info = {}) {
   if (!fingerprint || !fingerprint.fileHash) return null;
   if (!Array.isArray(store.usedTickets)) store.usedTickets = [];
@@ -470,6 +491,7 @@ module.exports = {
   findDuplicateTicket,
   registerUsedTicket,
   unlockMemberGreeting,
+  unlockAllPendingGreetings,
   setMemberVerified,
   recordInvite,
   getInviteCount,

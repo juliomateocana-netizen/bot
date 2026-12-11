@@ -25,6 +25,7 @@ const {
   findDuplicateTicket,
   registerUsedTicket,
   unlockMemberGreeting,
+  unlockAllPendingGreetings,
   setMemberVerified,
   recordInvite
 } = require("./store");
@@ -40,6 +41,7 @@ const {
   matchesUser,
   getPendingTicketEscrowsForSeller,
   getPendingPaymentEscrowsForBuyer,
+  getPendingProofEscrowsForBuyer,
   getActiveEscrowsForUser,
   getPendingAdminConfirmEscrows,
   getEscrowByAdminPollId,
@@ -77,6 +79,10 @@ const DEFAULT_COUNTRY_CODE = cleanPhone(process.env.DEFAULT_COUNTRY_CODE || "34"
 const AUTO_ANTI_SCAM = (process.env.AUTO_ANTI_SCAM || "true").toLowerCase() !== "false";
 const AUTO_WARN_COOLDOWN_MS = 10 * 60 * 1000;
 const ESCROW_ADMIN_PHONE = cleanPhone(process.env.ESCROW_ADMIN_PHONE || "34694311723");
+const BIZUM_NUMBERS = (process.env.BIZUM_NUMBERS || "694 311 723, 711 516 311")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
 const BOT_NAME = (process.env.BOT_NAME || "Masa Universitaria Bot").trim();
 const BOT_LOGO_PATH = path.join(__dirname, "logo.png");
 const BANNER_PAGO_PATH = path.join(__dirname, "banner_pago.jpg");
@@ -776,17 +782,30 @@ async function kickAndBlacklistUser({ groupId, target, reason, adminJid }) {
 }
 
 async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, proofMime = "image/jpeg") {
+  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+  const qty = escrow.quantity || 1;
+  const qtyLabel = qty === 1 ? "1 entrada" : `${qty} entradas`;
   const pdfLine = escrow.pdfCheck ? `\n${formatPdfCheckShort(escrow.pdfCheck)}` : "";
-  const summary = `💳 CONFIRMAR PAGO ${escrow.id}\n🛒 ${formatParty(escrow.buyer)} → 🎟️ ${formatParty(escrow.seller)}${pdfLine}`;
+  const priceLine = pricing.totalEur > 0
+    ? `\n💵 Total Bizum: *${pricing.totalEur.toFixed(2)} €* (Concepto: *${escrow.id}*)\n📤 Vendedor: *${pricing.basePriceEur.toFixed(2)} €* · Tu 10%: *${pricing.feeEur.toFixed(2)} €*`
+    : `\n📝 Concepto: *${escrow.id}*`;
+
+  const summary = `💳 *CONFIRMAR BIZUM — ${escrow.id}* (${qtyLabel})\n🛒 ${formatParty(escrow.buyer)} → 🎟️ ${formatParty(escrow.seller)}${priceLine}${pdfLine}`;
 
   try {
     if (proofBuffer) {
       await sendPrivateContent(ESCROW_ADMIN_PHONE, { image: proofBuffer, mimetype: proofMime, caption: summary });
+    } else {
+      await sendPrivateText(ESCROW_ADMIN_PHONE, summary);
     }
+
+    const pollTitle = pricing.totalEur > 0
+      ? `¿Confirmar Bizum ${escrow.id} (${pricing.totalEur.toFixed(2)} €)?`
+      : `¿Confirmar Bizum ${escrow.id}?`;
 
     const pollMsg = await sendPrivatePoll(
       ESCROW_ADMIN_PHONE,
-      proofBuffer ? `¿Confirmar pago ${escrow.id}?` : summary,
+      pollTitle,
       ["✅ SÍ, confirmar y entregar entrada", "❌ NO, rechazar pago"]
     );
 
@@ -798,7 +817,7 @@ async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, pr
     if (buyerJid) {
       await sendText(
         buyerJid,
-        `⏳ *${escrow.id}* enviado a confirmación. En cuanto el admin confirme, te mando el PDF aquí.`
+        `⏳ *Captura enviada (${escrow.id}).* En cuanto el administrador confirme el Bizum, te mando ${qty === 1 ? "el PDF" : `los ${qty} PDFs`} aquí.`
       );
     }
     return true;
@@ -807,6 +826,46 @@ async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, pr
     if (buyerJid) await sendText(buyerJid, "❌ No pude contactar con el administrador.");
     return false;
   }
+}
+
+async function sendBuyerBizumInstructions(escrow, pdfCheck = null) {
+  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+  const neededQty = escrow.quantity || 1;
+  const headerLine =
+    pdfCheck && pdfCheck.verdict === "SOSPECHOSO"
+      ? `⚠️ *${neededQty > 1 ? `${neededQty} entradas aseguradas` : "Entrada asegurada"} con alertas (${escrow.id})*`
+      : `✅ *${neededQty > 1 ? `${neededQty} entradas aseguradas` : "Entrada asegurada"} (${escrow.id})*`;
+
+  const bizumList = BIZUM_NUMBERS.map((n) => `• *${n}*`).join("\n");
+  const totalLine = pricing.totalEur > 0
+    ? `💳 Total Bizum: *${pricing.totalEur.toFixed(2)} €* (${pricing.basePriceEur.toFixed(2)} € + 10% gestión)`
+    : "💳 Realiza el Bizum del importe acordado (+10% gestión)";
+
+  const captionLines = [
+    headerLine,
+    pdfCheck && pdfCheck.verdict === "SOSPECHOSO" ? formatPdfCheckShort(pdfCheck) : null,
+    totalLine,
+    `📱 Haz Bizum a uno de estos números:\n${bizumList}`,
+    `📝 Concepto obligatorio: *${escrow.id}*`
+  ].filter(Boolean).join("\n");
+
+  if (fs.existsSync(BANNER_PAGO_PATH)) {
+    await sendPrivateContent(escrow.buyer, {
+      image: fs.readFileSync(BANNER_PAGO_PATH),
+      mimetype: "image/jpeg",
+      caption: captionLines
+    });
+  } else {
+    await sendPrivateText(escrow.buyer, captionLines);
+  }
+
+  const pollMsg = await sendPrivatePoll(
+    escrow.buyer,
+    `💳 ${escrow.id} — Cuando hagas el Bizum, pulsa abajo:`,
+    ["💳 Ya he pagado", "❌ Cancelar compra"]
+  );
+  escrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
+  saveStore(store);
 }
 
 async function cancelEscrowByParty(escrow, actorIdentity, actorJid) {
@@ -950,12 +1009,22 @@ async function confirmEscrowPayment(escrow, adminJid = "") {
     return false;
   }
 
+  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+
   try {
-    await sendPrivateText(escrow.seller, `✅ *${escrow.id}* completada. Pago confirmado y entrada entregada.`);
+    await sendPrivateText(
+      escrow.seller,
+      pricing.basePriceEur > 0
+        ? `✅ *${escrow.id}* completada. Pago confirmado y entrada entregada. El admin te enviará tus *${pricing.basePriceEur.toFixed(2)} €* en breve.`
+        : `✅ *${escrow.id}* completada. Pago confirmado y entrada entregada.`
+    );
   } catch (_) {}
 
   if (adminJid) {
-    await sendText(adminJid, `✅ *${escrow.id}* confirmada y entrada entregada.`);
+    const payoutNote = pricing.basePriceEur > 0
+      ? `\n📤 Recuerda enviar *${pricing.basePriceEur.toFixed(2)} €* a *${formatParty(escrow.seller)}* (tu 10%: *${pricing.feeEur.toFixed(2)} €*).`
+      : "";
+    await sendText(adminJid, `✅ *${escrow.id}* confirmada y PDF entregado al comprador.${payoutNote}`);
   }
   return true;
 }
@@ -967,20 +1036,12 @@ async function rejectEscrowPayment(escrow, adminJid = "") {
   escrow.adminPollMsgId = null;
   saveStore(store);
 
-  const sellerPhoneText = escrow.seller.phone ? `+${escrow.seller.phone}` : formatParty(escrow.seller);
-
   try {
     await sendPrivateText(
       escrow.buyer,
-      `❌ Pago no confirmado (*${escrow.id}*). Revisa el Bizum a *${sellerPhoneText}* y pulsa el botón o escribe *!pagado*.`
+      `❌ Bizum no confirmado (*${escrow.id}*). Revisa el envío (concepto *${escrow.id}*) y vuelve a intentarlo:`
     );
-    const pollMsg = await sendPrivatePoll(
-      escrow.buyer,
-      `💳 ${escrow.id} — ¿Ya pagaste a ${sellerPhoneText}?`,
-      ["💳 Ya he pagado (avisar al admin)", "❌ Cancelar compra"]
-    );
-    escrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
-    saveStore(store);
+    await sendBuyerBizumInstructions(escrow, escrow.pdfCheck || null);
   } catch (_) {}
 
   if (adminJid) {
@@ -1032,7 +1093,7 @@ async function handlePrivateMessage(rawMsg) {
           `Hacemos de *intermediario seguro* para comprar y vender entradas sin estafas:`,
           `1️⃣ Pon *!compra @vendedor <precio>* en el grupo.`,
           `2️⃣ El vendedor nos pasa el *PDF original* y comprobamos que sea real y no esté duplicado.`,
-          `3️⃣ Pagas con nuestro enlace seguro y recibes el PDF al instante.`,
+          `3️⃣ Pagas por Bizum con el concepto del ticket, mandas la captura y al confirmarse recibes el PDF al instante.`,
           "",
           `💡 Usa *!help* en el grupo para ver todos los comandos.`
         ].join("\n")
@@ -1117,7 +1178,7 @@ async function handlePrivateMessage(rawMsg) {
     return;
   }
 
-  // 4) Buyer !pagado
+  // 4) Buyer !pagado in private (with or without screenshot)
   if (first === "!pagado" || first === "pagado") {
     const buyerPending = getPendingPaymentEscrowsForBuyer(store, sender);
     if (buyerPending.length === 0) {
@@ -1134,17 +1195,55 @@ async function handlePrivateMessage(rawMsg) {
       return;
     }
 
-    let proofBuffer = null;
-    let proofMime = "image/jpeg";
     const mediaPart = getMediaPart(rawMsg);
     if (mediaPart && mediaPart.kind === "image") {
       try {
-        proofBuffer = await baileysApi.downloadMediaMessage(rawMsg, "buffer", {});
-        proofMime = mediaPart.mimetype;
-      } catch (_) {}
+        const proofBuffer = await baileysApi.downloadMediaMessage(rawMsg, "buffer", {});
+        await requestAdminConfirmation(targetEscrow, senderJid, proofBuffer, mediaPart.mimetype);
+      } catch (_) {
+        await sendText(senderJid, "❌ Error descargando la captura. Envíala de nuevo.");
+      }
+      return;
     }
 
-    await requestAdminConfirmation(targetEscrow, senderJid, proofBuffer, proofMime);
+    targetEscrow.status = ESCROW_STATUS.WAITING_PROOF;
+    targetEscrow.buyerPollMsgId = null;
+    saveStore(store);
+    await sendText(
+      senderJid,
+      `📸 *Perfecto (${targetEscrow.id}).*\nEnvíame ahora aquí la *captura del Bizum* (foto) para que el administrador lo confirme y te mande la entrada.`
+    );
+    return;
+  }
+
+  // 4b) Buyer sending Bizum screenshot while in WAITING_PROOF
+  const proofEscrows = getPendingProofEscrowsForBuyer(store, sender);
+  if (proofEscrows.length > 0) {
+    const mediaPart = getMediaPart(rawMsg);
+    if (!mediaPart || mediaPart.kind !== "image") {
+      await sendText(
+        senderJid,
+        `📸 Envíame la *captura del Bizum* (como foto/imagen) para *${proofEscrows[0].id}*.`
+      );
+      return;
+    }
+
+    let targetEscrow = proofEscrows[0];
+    if (proofEscrows.length > 1) {
+      const matchInCaption = body.match(/CS-\d+/i);
+      if (matchInCaption) {
+        const matched = proofEscrows.find((e) => e.id === matchInCaption[0].toUpperCase());
+        if (matched) targetEscrow = matched;
+      }
+    }
+
+    try {
+      const proofBuffer = await baileysApi.downloadMediaMessage(rawMsg, "buffer", {});
+      await requestAdminConfirmation(targetEscrow, senderJid, proofBuffer, mediaPart.mimetype);
+    } catch (err) {
+      console.error("Error descargando captura de Bizum:", err.message || err);
+      await sendText(senderJid, "❌ Error descargando la captura. Envíala de nuevo.");
+    }
     return;
   }
 
@@ -1294,64 +1393,9 @@ async function handlePrivateMessage(rawMsg) {
     );
   }
 
-  const sellerPhoneDisplay = targetEscrow.seller.phone
-    ? `+${targetEscrow.seller.phone}`
-    : formatParty(targetEscrow.seller);
-
-  const headerLine =
-    pdfCheck.verdict === "SOSPECHOSO"
-      ? `⚠️ *${neededQty > 1 ? `${neededQty} entradas aseguradas` : "Entrada asegurada"} con alertas (${targetEscrow.id})*`
-      : `✅ *${neededQty > 1 ? `${neededQty} entradas aseguradas` : "Entrada asegurada"} (${targetEscrow.id})*`;
-
-  // If escrow has a price and Stripe is configured -> create automatic Stripe Checkout link (+10% fee)
-  if (targetEscrow.pricing && getStripeKey()) {
-    try {
-      const checkout = await createEscrowCheckoutSession({
-        escrow: targetEscrow,
-        basePriceEur: targetEscrow.pricing.basePriceEur
-      });
-      targetEscrow.stripeSessionId = checkout.sessionId;
-      targetEscrow.stripeCheckoutUrl = checkout.url;
-      saveStore(store);
-
-      const shortPayUrl = `${getPublicBaseUrl()}/p/${targetEscrow.id}`;
-      const captionLines = [
-        headerLine,
-        pdfCheck.verdict === "SOSPECHOSO" ? formatPdfCheckShort(pdfCheck) : null,
-        `💳 Total: *${checkout.pricing.totalEur.toFixed(2)} €* (${checkout.pricing.basePriceEur.toFixed(2)} € + 10% gestión)`,
-        `👉 Pagar aquí: ${shortPayUrl}`,
-        `_(Recibirás el PDF automáticamente aquí al pagar)_`
-      ].filter(Boolean).join("\n");
-
-      if (fs.existsSync(BANNER_PAGO_PATH)) {
-        await sendPrivateContent(targetEscrow.buyer, {
-          image: fs.readFileSync(BANNER_PAGO_PATH),
-          mimetype: "image/jpeg",
-          caption: captionLines
-        });
-      } else {
-        await sendPrivateText(targetEscrow.buyer, captionLines);
-      }
-      return;
-    } catch (err) {
-      console.error(`Error creando link Stripe (${targetEscrow.id}):`, err.message || err);
-      await sendPrivateText(
-        ESCROW_ADMIN_PHONE,
-        `⚠️ Error creando link de Stripe para *${targetEscrow.id}*: ${err.message || err}`
-      );
-    }
-  }
-
-  // Fallback to Bizum + button flow if Stripe is not configured
+  // Notify buyer privately with banner + Bizum numbers (+10% fee) + concepto CS-X + button
   try {
-    const pollTitle = `${headerLine.replace(/\*/g, "")}\n${formatPdfCheckShort(pdfCheck)}\n💳 Paga a ${sellerPhoneDisplay} y pulsa abajo:`;
-    const pollMsg = await sendPrivatePoll(
-      targetEscrow.buyer,
-      pollTitle,
-      ["💳 Ya he pagado (avisar al admin)", "❌ Cancelar compra"]
-    );
-    targetEscrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
-    saveStore(store);
+    await sendBuyerBizumInstructions(targetEscrow, pdfCheck);
   } catch (error) {
     console.error("Error avisando al comprador:", error.message || error);
   }
@@ -1474,7 +1518,7 @@ async function handleGroupMessage(rawMsg) {
   const command = parts[0].toLowerCase();
   const args = parts.slice(1).join(" ").trim();
 
-  const supportedCommands = ["!help", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar"];
+  const supportedCommands = ["!help", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify"];
   if (!supportedCommands.includes(command)) return;
 
   const cooldownKey = `${groupId}:${sender.key}`;
@@ -1492,13 +1536,73 @@ async function handleGroupMessage(rawMsg) {
       sender,
       [
         `🎟️ *${groupName}* — Comandos:`,
-        `• *!compra @vendedor <precio> [cantidad]* — Compra segura con PDF + pago Stripe`,
+        `• *!compra @vendedor <precio> [cantidad]* — Compra segura con PDF + Bizum`,
         `• *!sospechosos* — Ver cuentas con alertas o reportes`,
         `• *!reportar @user motivo* — Reportar a un posible estafador`,
         `• *!help* — Ver esta lista`,
-        `_(Admins: !fiable / !limpiar)_`
+        `_(Admins: !fiable / !limpiar / !verify @todos)_`
       ].join("\n")
     );
+    return;
+  }
+
+  // 0b. !verify @todos (only from owner 694311723)
+  if (command === "!verify") {
+    if (!isEscrowAdmin(sender)) {
+      await replyPrivately(rawMsg, sender, "🔒 Solo el propietario puede usar `!verify`.");
+      return;
+    }
+
+    const argLower = args.trim().toLowerCase();
+    if (argLower === "@todos" || argLower === "todos" || argLower === "all") {
+      const unlocked = unlockAllPendingGreetings(store, groupId);
+      saveStore(store);
+
+      for (const item of unlocked) {
+        if (item.welcomeMsg && item.welcomeMsg.key) {
+          try {
+            const mentionJid = item.welcomeMsg.mentionJid || (item.phone ? phoneToJid(item.phone) : item.lid);
+            await sock.sendMessage(groupId, {
+              text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
+              mentions: mentionJid ? [mentionJid] : [],
+              edit: item.welcomeMsg.key
+            });
+          } catch (_) {}
+        }
+      }
+
+      await replyPrivately(
+        rawMsg,
+        sender,
+        unlocked.length > 0
+          ? `✅ Verificados *${unlocked.length}* miembro(s) pendientes en *${groupName}*.`
+          : `ℹ️ No había ningún miembro pendiente de verificar en *${groupName}*.`
+      );
+      return;
+    }
+
+    const lookup = findParticipantInMeta(meta, args, mentionedJids);
+    if (lookup.status !== "found") {
+      await replyPrivately(rawMsg, sender, "❗ Uso: `!verify @todos` o `!verify @usuario`");
+      return;
+    }
+
+    const unlockedList = unlockMemberGreeting(store, lookup.participant);
+    saveStore(store);
+    for (const item of unlockedList) {
+      if (item.welcomeMsg && item.welcomeMsg.key) {
+        try {
+          const mentionJid = item.welcomeMsg.mentionJid || lookup.participant.rawId;
+          await sock.sendMessage(item.groupId, {
+            text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
+            mentions: mentionJid ? [mentionJid] : [],
+            edit: item.welcomeMsg.key
+          });
+        } catch (_) {}
+      }
+    }
+
+    await replyPrivately(rawMsg, sender, `✅ *${formatDisplayName(lookup.participant)}* verificado.`);
     return;
   }
 
@@ -1595,7 +1699,7 @@ async function handleGroupMessage(rawMsg) {
       await replyPrivately(
         rawMsg,
         sender,
-        `🛡️ *${escrow.id} iniciada* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: *${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*).\n📩 Ya le pedí ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`} al vendedor. Te mandaré el link de pago aquí cuando pasen la verificación.`
+        `🛡️ *${escrow.id} iniciada* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: *${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*).\n📩 Ya le pedí ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`} al vendedor. Te mandaré los datos del Bizum aquí cuando pasen la verificación.`
       );
     } else {
       const botPhone = getBotPhoneDigits();
@@ -1803,7 +1907,13 @@ async function handlePollUpdate(key, pollUpdates) {
   if (buyerEscrow) {
     const buyerJid = (latestUpdate && latestUpdate.pollUpdateMessageKey && latestUpdate.pollUpdateMessageKey.remoteJid) || getPrivateJid(buyerEscrow.buyer);
     if (selectedIndex === 0) {
-      await requestAdminConfirmation(buyerEscrow, buyerJid, null);
+      buyerEscrow.status = ESCROW_STATUS.WAITING_PROOF;
+      buyerEscrow.buyerPollMsgId = null;
+      saveStore(store);
+      await sendText(
+        buyerJid,
+        `📸 *Perfecto (${buyerEscrow.id}).*\nEnvíame ahora aquí la *captura del Bizum* (foto) para que el administrador lo confirme y te entregue ${buyerEscrow.quantity > 1 ? `las ${buyerEscrow.quantity} entradas` : "la entrada"}.`
+      );
     } else if (selectedIndex === 1) {
       await cancelEscrowByParty(buyerEscrow, buyerEscrow.buyer || voterIdentity, buyerJid);
     }
@@ -1870,7 +1980,7 @@ async function startBot() {
       latestQrDataUrl = "";
       console.log(`${BOT_NAME} conectado con Baileys (bajo consumo RAM).`);
       console.log(`Admin Compra Segura: +${ESCROW_ADMIN_PHONE}`);
-      console.log("Comandos activos: !help, !compra, !sospechosos, !reportar, !fiable, !limpiar");
+      console.log("Comandos activos: !help, !compra, !sospechosos, !reportar, !fiable, !limpiar, !verify");
       await configureBotProfile();
       await syncAllGroups();
     }
