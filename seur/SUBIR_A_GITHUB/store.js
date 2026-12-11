@@ -8,7 +8,8 @@ function createEmptyStore() {
   return {
     groups: {},
     blacklist: {},
-    usedTickets: []
+    usedTickets: [],
+    userProfiles: {}
   };
 }
 
@@ -348,6 +349,136 @@ function unlockAllPendingGreetings(store, groupId) {
   return unlocked;
 }
 
+function ensureUserProfiles(store) {
+  if (!store.userProfiles || typeof store.userProfiles !== "object") {
+    store.userProfiles = {};
+  }
+  return store.userProfiles;
+}
+
+function updateUserProfile(store, userIdentity, patch = {}) {
+  if (!userIdentity || !userIdentity.key) return null;
+  const profiles = ensureUserProfiles(store);
+
+  // Try to find existing profile by key, phone, or lid
+  let existingKey = null;
+  if (profiles[userIdentity.key]) existingKey = userIdentity.key;
+  else {
+    for (const [k, p] of Object.entries(profiles)) {
+      if (!p) continue;
+      if (userIdentity.phone && p.phone && userIdentity.phone === p.phone) {
+        existingKey = k;
+        break;
+      }
+      if (userIdentity.lid && p.lid && userIdentity.lid === p.lid) {
+        existingKey = k;
+        break;
+      }
+    }
+  }
+
+  const targetKey = existingKey || userIdentity.key;
+  if (!profiles[targetKey]) {
+    profiles[targetKey] = {
+      key: targetKey,
+      phone: userIdentity.phone || "",
+      lid: userIdentity.lid || "",
+      name: userIdentity.name || "",
+      instagram: "",
+      device: "",
+      firstSeenAt: Date.now(),
+      lastSeenAt: Date.now()
+    };
+  }
+
+  const profile = profiles[targetKey];
+  if (userIdentity.phone) profile.phone = userIdentity.phone;
+  if (userIdentity.lid) profile.lid = userIdentity.lid;
+  if (userIdentity.name) profile.name = userIdentity.name;
+  if (patch.instagram) profile.instagram = patch.instagram;
+  if (patch.device && patch.device !== "unknown") profile.device = patch.device;
+  profile.lastSeenAt = Date.now();
+
+  return profile;
+}
+
+function findUserProfile(store, query, mentionedIdentity = null) {
+  const profiles = ensureUserProfiles(store);
+  const allProfiles = Object.values(profiles).filter(Boolean);
+
+  // Also index group members as fallback if they never texted privately
+  const groupMemberMatches = [];
+  for (const group of Object.values(store.groups || {})) {
+    if (!group || !group.members) continue;
+    for (const [mKey, m] of Object.entries(group.members)) {
+      if (!m) continue;
+      groupMemberMatches.push({
+        key: mKey,
+        phone: m.phone || "",
+        lid: m.lid || "",
+        name: m.name || "",
+        joinedAt: m.joinedAt,
+        messageCount: m.messageCount || 0,
+        reports: Array.isArray(m.reports) ? m.reports.length : 0,
+        fakeTicketAttempts: m.fakeTicketAttempts || 0,
+        verified: Boolean(m.verified)
+      });
+    }
+  }
+
+  const findMemberStats = (identity) => {
+    return groupMemberMatches.find(
+      (m) =>
+        (identity.key && m.key === identity.key) ||
+        (identity.phone && m.phone && identity.phone === m.phone) ||
+        (identity.lid && m.lid && identity.lid === m.lid)
+    ) || null;
+  };
+
+  // 1) Match by mentionedIdentity
+  if (mentionedIdentity && mentionedIdentity.key) {
+    const prof = allProfiles.find(
+      (p) =>
+        p.key === mentionedIdentity.key ||
+        (mentionedIdentity.phone && p.phone === mentionedIdentity.phone) ||
+        (mentionedIdentity.lid && p.lid === mentionedIdentity.lid)
+    );
+    const stats = findMemberStats(mentionedIdentity);
+    if (prof || stats) {
+      return { profile: prof || { ...mentionedIdentity, instagram: "", device: "" }, stats };
+    }
+  }
+
+  // 2) Match by phone digits or name substring
+  const digits = cleanPhone(query);
+  const qLower = String(query || "").replace(/^@/, "").trim().toLowerCase();
+
+  const matchesQuery = (obj) => {
+    if (digits && digits.length >= 5 && obj.phone) {
+      if (obj.phone === digits || obj.phone.endsWith(digits) || digits.endsWith(obj.phone)) {
+        return true;
+      }
+    }
+    if (qLower && qLower.length >= 2) {
+      if (obj.name && obj.name.toLowerCase().includes(qLower)) return true;
+      if (obj.instagram && obj.instagram.toLowerCase().includes(qLower)) return true;
+    }
+    return false;
+  };
+
+  const profMatch = allProfiles.find(matchesQuery);
+  if (profMatch) {
+    return { profile: profMatch, stats: findMemberStats(profMatch) };
+  }
+
+  const memberMatch = groupMemberMatches.find(matchesQuery);
+  if (memberMatch) {
+    return { profile: { ...memberMatch, instagram: "", device: "" }, stats: memberMatch };
+  }
+
+  return null;
+}
+
 function registerUsedTicket(store, fingerprint, info = {}) {
   if (!fingerprint || !fingerprint.fileHash) return null;
   if (!Array.isArray(store.usedTickets)) store.usedTickets = [];
@@ -492,6 +623,8 @@ module.exports = {
   registerUsedTicket,
   unlockMemberGreeting,
   unlockAllPendingGreetings,
+  updateUserProfile,
+  findUserProfile,
   setMemberVerified,
   recordInvite,
   getInviteCount,

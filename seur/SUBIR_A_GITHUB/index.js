@@ -26,8 +26,11 @@ const {
   registerUsedTicket,
   unlockMemberGreeting,
   unlockAllPendingGreetings,
+  updateUserProfile,
+  findUserProfile,
   setMemberVerified,
-  recordInvite
+  recordInvite,
+  formatDate
 } = require("./store");
 const {
   analyzeMember,
@@ -86,6 +89,7 @@ const BIZUM_NUMBERS = (process.env.BIZUM_NUMBERS || "694 311 723, 711 516 311")
 const BOT_NAME = (process.env.BOT_NAME || "Masa Universitaria Bot").trim();
 const BOT_LOGO_PATH = path.join(__dirname, "logo.png");
 const BANNER_PAGO_PATH = path.join(__dirname, "banner_pago.jpg");
+const TUTORIAL_VIDEO_PATH = path.join(__dirname, "tutorial.mp4");
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
 const AUTH_DIR = path.join(DATA_DIR, "baileys_auth_v7");
 const PORT = Number(process.env.PORT || 3000);
@@ -304,6 +308,52 @@ function identityFromJid(jid, extra = {}) {
 function formatDisplayName(identity) {
   const displayPhone = identity.phone ? `+${identity.phone}` : identity.key;
   return identity.name ? `${identity.name} (${displayPhone})` : displayPhone;
+}
+
+function detectDeviceLabel(msgId) {
+  if (!msgId || !baileysApi || typeof baileysApi.getDevice !== "function") return "";
+  try {
+    const dev = baileysApi.getDevice(msgId);
+    const map = {
+      ios: "iPhone (iOS)",
+      android: "Android",
+      web: "WhatsApp Web",
+      desktop: "WhatsApp Desktop"
+    };
+    return map[dev] || dev || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function formatUserIgCard(found, storeObj) {
+  const { profile, stats } = found;
+  const phone = profile.phone ? `+${profile.phone}` : "Desconocido";
+  const name = profile.name || "Sin nombre";
+  const ig = profile.instagram || "No registrado";
+  const device = profile.device || "No detectado aún";
+  const banned = isBlacklisted(storeObj, profile);
+
+  const lines = [
+    `🔎 *PERFIL DE USUARIO*`,
+    `👤 *Nombre:* ${name}`,
+    `📱 *Teléfono:* ${phone}`,
+    profile.lid ? `🆔 *LID:* ${profile.lid}` : null,
+    `📸 *Instagram:* ${ig}`,
+    `💻 *Dispositivo:* ${device}`
+  ].filter(Boolean);
+
+  if (stats) {
+    const since = stats.joinedAt ? formatDate(stats.joinedAt) : "-";
+    lines.push(
+      `📊 *Historial:* ${stats.messageCount} msgs · ${stats.reports} rep. · ${stats.fakeTicketAttempts} PDF falso · Desde ${since}`
+    );
+    if (stats.verified) lines.push("✅ Marcado como *fiable*");
+  }
+  if (banned) {
+    lines.push("🔨 *ESTADO: EN LISTA NEGRA*");
+  }
+  return lines.join("\n");
 }
 
 function isEscrowAdmin(identity) {
@@ -1056,6 +1106,12 @@ async function handlePrivateMessage(rawMsg) {
     altJid: rawMsg.key.remoteJidAlt,
     name: rawMsg.pushName || ""
   });
+
+  // Always capture latest device type & profile info
+  const detectedDevice = detectDeviceLabel(rawMsg.key && rawMsg.key.id);
+  updateUserProfile(store, sender, { device: detectedDevice });
+  saveStore(store);
+
   const body = getMessageText(rawMsg);
   const tokens = body ? body.split(/\s+/) : [];
   const first = tokens[0] ? tokens[0].toLowerCase() : "";
@@ -1098,20 +1154,155 @@ async function handlePrivateMessage(rawMsg) {
           `💡 Usa *!help* en el grupo para ver todos los comandos.`
         ].join("\n")
       );
+
+      const tutorialText = [
+        "‼️ *TE ADJUNTO EL VÍDEO TUTORIAL DE COMO SE HACEN LAS COMPRAS-VENTAS EN ESTE GRUPO PARA QUE NADIE SALGA ESTAFADO JAMÁS*",
+        "",
+        "➡️ *Siempre que quieras comprar entradas más baratas por este grupo, siempre hazlo con el bot porque 100% vuestro dinero está seguro y la entrada está más que asegurada y entrega inmediata una vez el pago, que les den a eso de las esperas impertinentes, todo rápido y sencillo.*"
+      ].join("\n");
+
+      try {
+        if (fs.existsSync(TUTORIAL_VIDEO_PATH)) {
+          await sock.sendMessage(senderJid, {
+            video: { url: TUTORIAL_VIDEO_PATH },
+            mimetype: "video/mp4",
+            caption: tutorialText
+          });
+        } else {
+          await sendText(senderJid, tutorialText);
+        }
+      } catch (err) {
+        console.error("Error enviando tutorial.mp4:", err.message || err);
+        await sendText(senderJid, tutorialText);
+      }
+
+      // Optional Instagram registration message
+      await sendText(
+        senderJid,
+        `📸 *(Opcional)* Si quieres, respóndeme con tu *@instagram* (ej: \`@tu_usuario\`) para dejar tu perfil registrado en *${groupNames}*.`
+      );
       return;
     }
   }
 
-  // 1) Admin text confirmation fallback
+  // 0b) Optional Instagram handle registration in private chat (e.g. "@usuario_ig")
+  if (body && /^@[a-zA-Z0-9._]{2,30}$/.test(body)) {
+    updateUserProfile(store, sender, { instagram: body, device: detectedDevice });
+    saveStore(store);
+    await sendText(senderJid, `✅ Instagram *${body}* guardado en tu perfil.`);
+    return;
+  }
+
+  // 1) Owner-only private commands (694311723): !list, !confirm, !ig, !pendientes, SI/NO
   if (isEscrowAdmin(sender) && body) {
-    if (first === "!pendientes" || first === "pendientes") {
-      const pending = getPendingAdminConfirmEscrows(store);
-      if (pending.length === 0) {
-        await sendText(senderJid, "✅ Sin compras pendientes.");
-      } else {
-        const list = pending.map((e) => `• *${e.id}*: ${formatParty(e.buyer)} ↔️ ${formatParty(e.seller)}`).join("\n");
-        await sendText(senderJid, `⏳ *Pendientes:*\n${list}\nResponde \`SI CS-X\` o \`NO CS-X\`.`);
+    // !list -> list all pending Bizum confirmations + buyers still pending to pay/send screenshot
+    if (first === "!list" || first === "!pendientes" || first === "pendientes") {
+      const allOpen = Object.values(store.escrows || {}).filter((e) =>
+        [
+          ESCROW_STATUS.WAITING_ADMIN_CONFIRM,
+          ESCROW_STATUS.WAITING_PROOF,
+          ESCROW_STATUS.TICKET_RECEIVED
+        ].includes(e.status)
+      );
+
+      if (allOpen.length === 0) {
+        await sendText(senderJid, "✅ No hay ninguna compra pendiente de Bizum ni de confirmación.");
+        return;
       }
+
+      const toConfirm = allOpen.filter((e) => e.status === ESCROW_STATUS.WAITING_ADMIN_CONFIRM);
+      const toPay = allOpen.filter(
+        (e) => e.status === ESCROW_STATUS.TICKET_RECEIVED || e.status === ESCROW_STATUS.WAITING_PROOF
+      );
+
+      const lines = ["📋 *LISTA DE COMPRAS PENDIENTES*"];
+
+      if (toConfirm.length > 0) {
+        lines.push("", `🔍 *Por confirmar Bizum (${toConfirm.length}):*`);
+        for (const e of toConfirm) {
+          const total = e.pricing ? `${e.pricing.totalEur.toFixed(2)} €` : "-";
+          const sellerAmt = e.pricing ? `${e.pricing.basePriceEur.toFixed(2)} €` : "-";
+          lines.push(`• *${e.id}* | 🛒 ${formatParty(e.buyer)} → 🎟️ ${formatParty(e.seller)}\n  💵 Bizum: *${total}* (vendedor: ${sellerAmt})`);
+        }
+      }
+
+      if (toPay.length > 0) {
+        lines.push("", `⏳ *Pendientes de enviar Bizum / captura (${toPay.length}):*`);
+        for (const e of toPay) {
+          const total = e.pricing ? `${e.pricing.totalEur.toFixed(2)} €` : "-";
+          const sub = e.status === ESCROW_STATUS.WAITING_PROOF ? "falta captura" : "sin pagar";
+          lines.push(`• *${e.id}* (${sub}) | 🛒 ${formatParty(e.buyer)} → 🎟️ ${formatParty(e.seller)}\n  💵 Debe enviar: *${total}*`);
+        }
+      }
+
+      lines.push("", "💡 Usa `!confirm <teléfono / CS-X>` para confirmar manualmente.");
+      await sendText(senderJid, lines.join("\n"));
+      return;
+    }
+
+    // !confirm <@comprador / teléfono / CS-X>
+    if (first === "!confirm") {
+      const query = tokens.slice(1).join(" ").trim();
+      const mentionedJids = getMentionedJids(rawMsg);
+      if (!query && mentionedJids.length === 0) {
+        await sendText(senderJid, "❗ Uso: `!confirm <CS-X o teléfono del comprador>`\nEjemplo: `!confirm CS-1` o `!confirm 612345678`");
+        return;
+      }
+
+      const openEscrows = Object.values(store.escrows || {})
+        .filter((e) =>
+          [
+            ESCROW_STATUS.WAITING_ADMIN_CONFIRM,
+            ESCROW_STATUS.WAITING_PROOF,
+            ESCROW_STATUS.TICKET_RECEIVED
+          ].includes(e.status)
+        )
+        .sort((a, b) => b.createdAt - a.createdAt);
+
+      let targetEscrow = getEscrowById(store, query);
+      if (!targetEscrow || !openEscrows.includes(targetEscrow)) {
+        const qDigits = cleanPhone(query);
+        const qLower = query.replace(/^@/, "").toLowerCase();
+        const mentionId = mentionedJids.length > 0 ? identityFromJid(mentionedJids[0]) : null;
+
+        targetEscrow = openEscrows.find((e) => {
+          if (mentionId && matchesUser(e.buyer, mentionId)) return true;
+          if (qDigits && qDigits.length >= 5 && e.buyer.phone) {
+            if (e.buyer.phone === qDigits || e.buyer.phone.endsWith(qDigits) || qDigits.endsWith(e.buyer.phone)) {
+              return true;
+            }
+          }
+          if (qLower && e.buyer.name && e.buyer.name.toLowerCase().includes(qLower)) return true;
+          return false;
+        });
+      }
+
+      if (!targetEscrow) {
+        await sendText(senderJid, `❌ No encuentro ninguna compra pendiente para *${query}*. Usa \`!list\` para verlas.`);
+        return;
+      }
+
+      // Allow manual confirmation even if buyer didn't click the button/send screenshot
+      targetEscrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
+      await confirmEscrowPayment(targetEscrow, senderJid);
+      return;
+    }
+
+    // !ig <número / @user> in private chat
+    if (first === "!ig") {
+      const query = tokens.slice(1).join(" ").trim();
+      const mentionedJids = getMentionedJids(rawMsg);
+      if (!query && mentionedJids.length === 0) {
+        await sendText(senderJid, "❗ Uso: `!ig <número o nombre>`");
+        return;
+      }
+      const mentionId = mentionedJids.length > 0 ? identityFromJid(mentionedJids[0]) : null;
+      const found = findUserProfile(store, query, mentionId);
+      if (!found) {
+        await sendText(senderJid, `❌ No tengo datos guardados de *${query}*.`);
+        return;
+      }
+      await sendText(senderJid, formatUserIgCard(found, store));
       return;
     }
 
@@ -1457,6 +1648,7 @@ async function handleGroupMessage(rawMsg) {
   }
 
   const senderRecord = recordMessageActivity(store, groupId, groupName, sender, Date.now());
+  updateUserProfile(store, sender, { device: detectDeviceLabel(rawMsg.key && rawMsg.key.id) });
   saveStore(store);
 
   // Enforce greeting verification for newly joined members (admins are exempt)
@@ -1518,7 +1710,7 @@ async function handleGroupMessage(rawMsg) {
   const command = parts[0].toLowerCase();
   const args = parts.slice(1).join(" ").trim();
 
-  const supportedCommands = ["!help", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify"];
+  const supportedCommands = ["!help", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify", "!ig"];
   if (!supportedCommands.includes(command)) return;
 
   const cooldownKey = `${groupId}:${sender.key}`;
@@ -1603,6 +1795,31 @@ async function handleGroupMessage(rawMsg) {
     }
 
     await replyPrivately(rawMsg, sender, `✅ *${formatDisplayName(lookup.participant)}* verificado.`);
+    return;
+  }
+
+  // 0c. !ig <número o @user> (only from owner 694311723, replies privately)
+  if (command === "!ig") {
+    if (!isEscrowAdmin(sender)) {
+      await replyPrivately(rawMsg, sender, "🔒 Solo el propietario puede usar `!ig`.");
+      return;
+    }
+
+    if (!args && mentionedJids.length === 0) {
+      await replyPrivately(rawMsg, sender, "❗ Uso: `!ig @usuario` o `!ig 612345678`");
+      return;
+    }
+
+    const lookup = findParticipantInMeta(meta, args, mentionedJids);
+    const mentionedIdentity = lookup.status === "found" ? lookup.participant : null;
+    const found = findUserProfile(store, args, mentionedIdentity);
+
+    if (!found) {
+      await replyPrivately(rawMsg, sender, `❌ No tengo datos guardados de *${args}*.`);
+      return;
+    }
+
+    await replyPrivately(rawMsg, sender, formatUserIgCard(found, store));
     return;
   }
 
