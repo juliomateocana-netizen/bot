@@ -296,20 +296,30 @@ function findDuplicateTicket(store, fingerprint) {
 function unlockMemberGreeting(store, userIdentity) {
   if (!store || !store.groups || !userIdentity) return [];
   const unlocked = [];
+  const uPhone = cleanPhone(userIdentity.phone || "");
+  const uName = String(userIdentity.name || "").trim().toLowerCase();
 
   for (const [groupId, group] of Object.entries(store.groups)) {
     if (!group || !group.members) continue;
     for (const [mKey, rawMember] of Object.entries(group.members)) {
       if (!rawMember || rawMember.verifiedGreeting !== false) continue;
+      const mPhone = cleanPhone(rawMember.phone || "");
+      const phoneMatch =
+        uPhone &&
+        mPhone &&
+        (uPhone === mPhone ||
+          (uPhone.length >= 9 && mPhone.length >= 9 && (uPhone.endsWith(mPhone) || mPhone.endsWith(uPhone))));
+
       const matches =
         (userIdentity.key && mKey === userIdentity.key) ||
-        (userIdentity.phone && rawMember.phone && userIdentity.phone === rawMember.phone) ||
+        phoneMatch ||
         (userIdentity.lid && rawMember.lid && userIdentity.lid === rawMember.lid) ||
-        (userIdentity.lid && mKey === userIdentity.lid);
+        (userIdentity.lid && mKey === userIdentity.lid) ||
+        (uName && uName.length >= 3 && rawMember.name && rawMember.name.trim().toLowerCase() === uName);
 
       if (matches) {
         rawMember.verifiedGreeting = true;
-        if (userIdentity.phone && !rawMember.phone) rawMember.phone = userIdentity.phone;
+        if (uPhone && !rawMember.phone) rawMember.phone = uPhone;
         if (userIdentity.lid && !rawMember.lid) rawMember.lid = userIdentity.lid;
         if (userIdentity.name && !rawMember.name) rawMember.name = userIdentity.name;
 
@@ -397,6 +407,7 @@ function updateUserProfile(store, userIdentity, patch = {}) {
   if (userIdentity.name) profile.name = userIdentity.name;
   if (patch.instagram) profile.instagram = patch.instagram;
   if (patch.device && patch.device !== "unknown") profile.device = patch.device;
+  if (patch.greetedAt) profile.greetedAt = patch.greetedAt;
   profile.lastSeenAt = Date.now();
 
   return profile;

@@ -54,6 +54,7 @@ function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller, pr
     },
     ticket: null,
     tickets: [],
+    bizumProof: null,
     stripeSessionId: null,
     stripeCheckoutUrl: null,
     adminPollMsgId: null,
@@ -67,7 +68,10 @@ function createEscrow(store, { sourceGroupId, sourceGroupName, buyer, seller, pr
 function getEscrowById(store, escrowId) {
   ensureEscrowStore(store);
   if (!escrowId) return null;
-  const normalized = String(escrowId).trim().toUpperCase().replace(/^#/, "");
+  let normalized = String(escrowId).trim().toUpperCase().replace(/^#/, "");
+  if (/^\d+$/.test(normalized)) {
+    normalized = `CS-${normalized}`;
+  }
   return store.escrows[normalized] || null;
 }
 
@@ -216,6 +220,35 @@ function loadTicketBuffers(escrow) {
   return result;
 }
 
+function saveProofMedia(escrow, buffer, mimetype = "image/jpeg") {
+  if (!escrow || !Buffer.isBuffer(buffer)) return null;
+  if (!fs.existsSync(TICKETS_DIR)) {
+    fs.mkdirSync(TICKETS_DIR, { recursive: true });
+  }
+  const ext = extensionFromMime(mimetype);
+  const safeFilename = `${escrow.id}_bizum_${Date.now()}.${ext}`;
+  const filePath = path.join(TICKETS_DIR, safeFilename);
+  fs.writeFileSync(filePath, buffer);
+
+  escrow.bizumProof = {
+    filePath,
+    mimetype: mimetype || "image/jpeg",
+    filename: `bizum_${escrow.id}.${ext}`,
+    receivedAt: Date.now()
+  };
+  return escrow.bizumProof;
+}
+
+function loadProofBuffer(escrow) {
+  if (!escrow || !escrow.bizumProof || !escrow.bizumProof.filePath) return null;
+  if (!fs.existsSync(escrow.bizumProof.filePath)) return null;
+  return {
+    buffer: fs.readFileSync(escrow.bizumProof.filePath),
+    mimetype: escrow.bizumProof.mimetype || "image/jpeg",
+    filename: escrow.bizumProof.filename || `bizum_${escrow.id}.jpg`
+  };
+}
+
 function loadTicketBuffer(escrow) {
   const all = loadTicketBuffers(escrow);
   return all[0] || null;
@@ -268,6 +301,8 @@ module.exports = {
   getPendingStripeEscrows,
   getEscrowByStripeSessionId,
   saveTicketMedia,
+  saveProofMedia,
+  loadProofBuffer,
   loadTicketBuffer,
   loadTicketBuffers,
   loadTicketMedia,

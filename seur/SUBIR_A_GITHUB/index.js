@@ -52,6 +52,8 @@ const {
   getPendingStripeEscrows,
   getEscrowByStripeSessionId,
   saveTicketMedia,
+  saveProofMedia,
+  loadProofBuffer,
   loadTicketBuffers,
   formatParty,
   formatEscrowStatusText
@@ -835,6 +837,14 @@ async function kickAndBlacklistUser({ groupId, target, reason, adminJid }) {
 }
 
 async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, proofMime = "image/jpeg") {
+  if (proofBuffer) {
+    try {
+      saveProofMedia(escrow, proofBuffer, proofMime);
+    } catch (err) {
+      console.error("Error guardando captura de Bizum:", err.message || err);
+    }
+  }
+
   const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
   const qty = escrow.quantity || 1;
   const qtyLabel = qty === 1 ? "1 entrada" : `${qty} entradas`;
@@ -878,6 +888,66 @@ async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, pr
     console.error("Error enviando confirmación al admin:", err.message || err);
     if (buyerJid) await sendText(buyerJid, "❌ No pude contactar con el administrador.");
     return false;
+  }
+}
+
+async function sendEscrowFullReport(targetPartyOrJid, escrow) {
+  const statusLabels = {
+    WAITING_TICKET: "⏳ Esperando PDF del vendedor",
+    TICKET_RECEIVED: "🎟️ PDF recibido — Esperando Bizum",
+    WAITING_PROOF: "📸 Esperando captura de Bizum",
+    WAITING_ADMIN_CONFIRM: "🔍 Pendiente de confirmar Bizum",
+    COMPLETED: "✅ Completada",
+    CANCELLED: "❌ Cancelada"
+  };
+
+  const qty = escrow.quantity || 1;
+  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+  const tickets = loadTicketBuffers(escrow);
+  const proof = loadProofBuffer(escrow);
+
+  const lines = [
+    `📋 *RESUMEN DE COMPRA ${escrow.id}*`,
+    `📌 *Estado:* ${statusLabels[escrow.status] || escrow.status}`,
+    `🛒 *Comprador:* ${formatParty(escrow.buyer)}`,
+    `🎟️ *Vendedor:* ${formatParty(escrow.seller)}`,
+    `🎫 *Entradas:* ${qty} (${tickets.length} PDF guardado/s)`,
+    pricing.totalEur > 0
+      ? `💶 *Importe:* ${pricing.totalEur.toFixed(2)} € (Vendedor: ${pricing.basePriceEur.toFixed(2)} € · Tu 10%: ${pricing.feeEur.toFixed(2)} €)`
+      : null,
+    escrow.pdfCheck ? formatPdfCheckShort(escrow.pdfCheck) : null,
+    `📅 *Creada:* ${formatDate(escrow.createdAt)}`,
+    escrow.completedAt ? `✅ *Completada:* ${formatDate(escrow.completedAt)}` : null,
+    escrow.cancelledAt ? `❌ *Cancelada:* ${formatDate(escrow.cancelledAt)}` : null,
+    `📸 *Captura Bizum:* ${proof ? "Adjunta abajo" : "No enviada"}`
+  ].filter(Boolean);
+
+  await sendPrivateText(targetPartyOrJid, lines.join("\n"));
+
+  for (let i = 0; i < tickets.length; i++) {
+    const t = tickets[i];
+    try {
+      await sendPrivateContent(targetPartyOrJid, {
+        document: t.buffer,
+        mimetype: t.mimetype,
+        fileName: t.filename,
+        caption: `📄 PDF ${i + 1}/${tickets.length} de *${escrow.id}*`
+      });
+    } catch (err) {
+      console.error(`Error adjuntando PDF en !id (${escrow.id}):`, err.message || err);
+    }
+  }
+
+  if (proof) {
+    try {
+      await sendPrivateContent(targetPartyOrJid, {
+        image: proof.buffer,
+        mimetype: proof.mimetype,
+        caption: `💳 Captura Bizum de *${escrow.id}*`
+      });
+    } catch (err) {
+      console.error(`Error adjuntando Bizum en !id (${escrow.id}):`, err.message || err);
+    }
   }
 }
 
@@ -1154,12 +1224,14 @@ async function handlePrivateMessage(rawMsg) {
   const first = tokens[0] ? tokens[0].toLowerCase() : "";
   const maybeId = tokens[1] ? tokens[1].toUpperCase().replace(/^#/, "") : "";
 
-  // 0) Unlock new group member when they say "hola" privately to the bot
-  if (body && /\bhola+\b/i.test(body)) {
+  // 0) Unlock new group member when they say "hola" (or greeting) privately to the bot — bulletproof
+  const isGreetingMsg = Boolean(body && (/^(hola+|hoola+|ola+|holi+|buenas|buenos|hey|hi)\b/i.test(body) || /\bhola+\b/i.test(body)));
+  if (isGreetingMsg) {
+    updateUserProfile(store, sender, { greetedAt: Date.now(), device: detectedDevice });
     const unlockedList = unlockMemberGreeting(store, sender);
-    if (unlockedList.length > 0) {
-      saveStore(store);
+    saveStore(store);
 
+    if (unlockedList.length > 0) {
       // Edit the group welcome message in place to "✅ ¡Bienvenido/a @user!"
       for (const item of unlockedList) {
         if (item.welcomeMsg && item.welcomeMsg.key) {
@@ -1217,6 +1289,16 @@ async function handlePrivateMessage(rawMsg) {
       await sendText(
         senderJid,
         `📸 *(Opcional)* Si quieres, respóndeme con tu *@instagram* (ej: \`@tu_usuario\`) para dejar tu perfil registrado en *${groupNames}*.`
+      );
+      return;
+    }
+
+    // Even if not found in pending list (e.g. LID mismatch or said Hola before joining), still confirm verified!
+    const hasOpenEscrow = getActiveEscrowsForUser(store, sender).length > 0;
+    if (!hasOpenEscrow) {
+      await sendText(
+        senderJid,
+        `✅ *¡Verificado/a!* Ya puedes escribir libremente en el grupo.\n📸 *(Opcional)* Puedes enviarme tu *@instagram* (ej: \`@tu_usuario\`) para dejarlo registrado.`
       );
       return;
     }
@@ -1322,6 +1404,22 @@ async function handlePrivateMessage(rawMsg) {
       // Allow manual confirmation even if buyer didn't click the button/send screenshot
       targetEscrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
       await confirmEscrowPayment(targetEscrow, senderJid);
+      return;
+    }
+
+    // !id <código> in private chat -> full purchase report + PDF + Bizum screenshot
+    if (first === "!id") {
+      const code = tokens.slice(1).join(" ").trim();
+      if (!code) {
+        await sendText(senderJid, "❗ Uso: `!id CS-1` (o `!id 1`)");
+        return;
+      }
+      const escrow = getEscrowById(store, code);
+      if (!escrow) {
+        await sendText(senderJid, `❌ No existe ninguna compra con código *${code}*.`);
+        return;
+      }
+      await sendEscrowFullReport(senderJid, escrow);
       return;
     }
 
@@ -1694,26 +1792,45 @@ async function handleGroupMessage(rawMsg) {
 
   // Enforce greeting verification for newly joined members (admins are exempt)
   if (senderRecord && senderRecord.verifiedGreeting === false && !isSenderAdminInMeta(meta, sender)) {
-    try {
-      await sock.sendMessage(groupId, { delete: rawMsg.key });
-      console.log(`[AUTO-DELETE] Mensaje borrado de usuario no verificado: ${sender.key}`);
-    } catch (err) {
-      console.error("No se pudo borrar mensaje de usuario no verificado:", err.message || err);
-    }
+    // Safety net: if user already said "Hola" privately (greetedAt in userProfiles), auto-unlock them now!
+    const existingProfile = findUserProfile(store, "", sender);
+    if (existingProfile && existingProfile.profile && existingProfile.profile.greetedAt) {
+      senderRecord.verifiedGreeting = true;
+      const welcomeMsg = senderRecord.welcomeMsg;
+      delete senderRecord.welcomeMsg;
+      saveStore(store);
+      if (welcomeMsg && welcomeMsg.key) {
+        try {
+          const mentionJid = welcomeMsg.mentionJid || participantJid || sender.rawId;
+          await sock.sendMessage(groupId, {
+            text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
+            mentions: mentionJid ? [mentionJid] : [],
+            edit: welcomeMsg.key
+          });
+        } catch (_) {}
+      }
+    } else {
+      try {
+        await sock.sendMessage(groupId, { delete: rawMsg.key });
+        console.log(`[AUTO-DELETE] Mensaje borrado de usuario no verificado: ${sender.key}`);
+      } catch (err) {
+        console.error("No se pudo borrar mensaje de usuario no verificado:", err.message || err);
+      }
 
-    const remindKey = `${groupId}:${sender.key}`;
-    const lastRemind = lastGreetingRemindByUser.get(remindKey) || 0;
-    if (Date.now() - lastRemind >= GREETING_REMIND_COOLDOWN_MS) {
-      lastGreetingRemindByUser.set(remindKey, Date.now());
-      const botPhone = getBotPhoneDigits();
-      const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=Hola` : "";
-      const mentionJid = participantJid || sender.rawId;
-      await sock.sendMessage(groupId, {
-        text: `🔒 @${jidUser(mentionJid)}, antes de escribir en el grupo envíame *Hola* por privado.${waLink}`,
-        mentions: mentionJid ? [mentionJid] : []
-      });
+      const remindKey = `${groupId}:${sender.key}`;
+      const lastRemind = lastGreetingRemindByUser.get(remindKey) || 0;
+      if (Date.now() - lastRemind >= GREETING_REMIND_COOLDOWN_MS) {
+        lastGreetingRemindByUser.set(remindKey, Date.now());
+        const botPhone = getBotPhoneDigits();
+        const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=Hola` : "";
+        const mentionJid = participantJid || sender.rawId;
+        await sock.sendMessage(groupId, {
+          text: `🔒 @${jidUser(mentionJid)}, antes de escribir en el grupo envíame *Hola* por privado.${waLink}`,
+          mentions: mentionJid ? [mentionJid] : []
+        });
+      }
+      return;
     }
-    return;
   }
 
   // Non-command group messages -> Matchmaker (compro <-> vendo) only (no public risk warnings in group)
@@ -1751,7 +1868,7 @@ async function handleGroupMessage(rawMsg) {
   const command = parts[0].toLowerCase();
   const args = parts.slice(1).join(" ").trim();
 
-  const supportedCommands = ["!help", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify", "!ig"];
+  const supportedCommands = ["!help", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify", "!ig", "!id"];
   if (!supportedCommands.includes(command)) return;
 
   const cooldownKey = `${groupId}:${sender.key}`;
@@ -1861,6 +1978,28 @@ async function handleGroupMessage(rawMsg) {
     }
 
     await replyPrivately(rawMsg, sender, formatUserIgCard(found, store));
+    return;
+  }
+
+  // 0d. !id <código> (only from owner 694311723, replies privately with summary + PDF + Bizum)
+  if (command === "!id") {
+    if (!isEscrowAdmin(sender)) {
+      await replyPrivately(rawMsg, sender, "🔒 Solo el propietario puede usar `!id`.");
+      return;
+    }
+    if (!args) {
+      await replyPrivately(rawMsg, sender, "❗ Uso: `!id CS-1` (o `!id 1`)");
+      return;
+    }
+    const escrow = getEscrowById(store, args);
+    if (!escrow) {
+      await replyPrivately(rawMsg, sender, `❌ No existe ninguna compra con código *${args}*.`);
+      return;
+    }
+    try {
+      await sock.sendMessage(groupId, { react: { text: "📩", key: rawMsg.key } });
+    } catch (_) {}
+    await sendEscrowFullReport(sender, escrow);
     return;
   }
 
@@ -2327,7 +2466,9 @@ async function startBot() {
           const mergedParticipant = typeof pItem === "object" && pItem !== null
             ? { ...(pMeta || {}), ...pItem }
             : (pMeta || { id: pJid });
-          const memberIdentity = participantToIdentity(mergedParticipant);
+          const memberIdentity = await enrichIdentityWithLidMapping(
+            participantToIdentity(mergedParticipant)
+          );
           if (!memberIdentity.key) continue;
 
           console.log(`[JOIN] grupo="${groupName}" user=${memberIdentity.key} phone=${memberIdentity.phone} lid=${memberIdentity.lid}`);
