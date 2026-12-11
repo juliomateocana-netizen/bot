@@ -460,11 +460,14 @@ function getBotPhoneDigits() {
 function unwrapMessage(message) {
   if (!message) return null;
   let m = message;
-  if (m.ephemeralMessage && m.ephemeralMessage.message) m = m.ephemeralMessage.message;
-  if (m.viewOnceMessage && m.viewOnceMessage.message) m = m.viewOnceMessage.message;
-  if (m.viewOnceMessageV2 && m.viewOnceMessageV2.message) m = m.viewOnceMessageV2.message;
-  if (m.documentWithCaptionMessage && m.documentWithCaptionMessage.message) {
-    m = m.documentWithCaptionMessage.message;
+  for (let i = 0; i < 4; i++) {
+    if (m.ephemeralMessage && m.ephemeralMessage.message) m = m.ephemeralMessage.message;
+    else if (m.viewOnceMessage && m.viewOnceMessage.message) m = m.viewOnceMessage.message;
+    else if (m.viewOnceMessageV2 && m.viewOnceMessageV2.message) m = m.viewOnceMessageV2.message;
+    else if (m.viewOnceMessageV2Extension && m.viewOnceMessageV2Extension.message) m = m.viewOnceMessageV2Extension.message;
+    else if (m.documentWithCaptionMessage && m.documentWithCaptionMessage.message) m = m.documentWithCaptionMessage.message;
+    else if (m.deviceSentMessage && m.deviceSentMessage.message) m = m.deviceSentMessage.message;
+    else break;
   }
   return m;
 }
@@ -1100,12 +1103,42 @@ async function rejectEscrowPayment(escrow, adminJid = "") {
   return true;
 }
 
+async function enrichIdentityWithLidMapping(identity) {
+  if (!identity || !sock || !sock.signalRepository || !sock.signalRepository.lidMapping) {
+    return identity;
+  }
+  const lidMapping = sock.signalRepository.lidMapping;
+  try {
+    if (identity.lid && !identity.phone && typeof lidMapping.getPNForLID === "function") {
+      const pnJid = await lidMapping.getPNForLID(identity.lid);
+      if (pnJid) {
+        const digits = cleanPhone(jidUser(pnJid));
+        if (digits) {
+          identity.phone = digits;
+          identity.key = digits;
+          identity.rawId = phoneToJid(digits);
+          cacheLidPhone(identity.lid, digits);
+        }
+      }
+    } else if (identity.phone && !identity.lid && typeof lidMapping.getLIDForPN === "function") {
+      const lidJid = await lidMapping.getLIDForPN(phoneToJid(identity.phone));
+      if (lidJid) {
+        identity.lid = lidJid;
+        cacheLidPhone(lidJid, identity.phone);
+      }
+    }
+  } catch (_) {}
+  return identity;
+}
+
 async function handlePrivateMessage(rawMsg) {
   const senderJid = rawMsg.key.remoteJid;
-  const sender = identityFromJid(senderJid, {
-    altJid: rawMsg.key.remoteJidAlt,
-    name: rawMsg.pushName || ""
-  });
+  const sender = await enrichIdentityWithLidMapping(
+    identityFromJid(senderJid, {
+      altJid: rawMsg.key.remoteJidAlt,
+      name: rawMsg.pushName || ""
+    })
+  );
 
   // Always capture latest device type & profile info
   const detectedDevice = detectDeviceLabel(rawMsg.key && rawMsg.key.id);
@@ -1113,6 +1146,10 @@ async function handlePrivateMessage(rawMsg) {
   saveStore(store);
 
   const body = getMessageText(rawMsg);
+  const incomingMedia = getMediaPart(rawMsg);
+  if (incomingMedia) {
+    console.log(`[DM MEDIA] from=${senderJid} phone=${sender.phone} lid=${sender.lid} kind=${incomingMedia.kind} mime=${incomingMedia.mimetype}`);
+  }
   const tokens = body ? body.split(/\s+/) : [];
   const first = tokens[0] ? tokens[0].toLowerCase() : "";
   const maybeId = tokens[1] ? tokens[1].toUpperCase().replace(/^#/, "") : "";
@@ -1407,23 +1444,27 @@ async function handlePrivateMessage(rawMsg) {
     return;
   }
 
-  // 4b) Buyer sending Bizum screenshot while in WAITING_PROOF
+  // 4b) Buyer sending Bizum screenshot (works in WAITING_PROOF and also if they send the photo directly in TICKET_RECEIVED)
   const proofEscrows = getPendingProofEscrowsForBuyer(store, sender);
-  if (proofEscrows.length > 0) {
-    const mediaPart = getMediaPart(rawMsg);
+  const buyerPayEscrows = proofEscrows.length > 0
+    ? proofEscrows
+    : (incomingMedia && incomingMedia.kind === "image" ? getPendingPaymentEscrowsForBuyer(store, sender) : []);
+
+  if (buyerPayEscrows.length > 0) {
+    const mediaPart = incomingMedia;
     if (!mediaPart || mediaPart.kind !== "image") {
       await sendText(
         senderJid,
-        `📸 Envíame la *captura del Bizum* (como foto/imagen) para *${proofEscrows[0].id}*.`
+        `📸 Envíame la *captura del Bizum* (como foto/imagen) para *${buyerPayEscrows[0].id}*.`
       );
       return;
     }
 
-    let targetEscrow = proofEscrows[0];
-    if (proofEscrows.length > 1) {
+    let targetEscrow = buyerPayEscrows[0];
+    if (buyerPayEscrows.length > 1) {
       const matchInCaption = body.match(/CS-\d+/i);
       if (matchInCaption) {
-        const matched = proofEscrows.find((e) => e.id === matchInCaption[0].toUpperCase());
+        const matched = buyerPayEscrows.find((e) => e.id === matchInCaption[0].toUpperCase());
         if (matched) targetEscrow = matched;
       }
     }
