@@ -31,13 +31,58 @@ function loadStore() {
   }
 }
 
-function saveStore(store) {
+let pendingSaveTimer = null;
+let pendingStoreRef = null;
+
+function writeStoreNow(store) {
+  if (!store) return;
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
   const tempFile = `${DATA_FILE}.tmp`;
-  fs.writeFileSync(tempFile, JSON.stringify(store, null, 2), "utf8");
+  fs.writeFileSync(tempFile, JSON.stringify(store), "utf8");
   fs.renameSync(tempFile, DATA_FILE);
+}
+
+function saveStore(store, options = {}) {
+  if (!store) return;
+  if (options && options.immediate) {
+    if (pendingSaveTimer) {
+      clearTimeout(pendingSaveTimer);
+      pendingSaveTimer = null;
+    }
+    pendingStoreRef = null;
+    writeStoreNow(store);
+    return;
+  }
+  pendingStoreRef = store;
+  if (pendingSaveTimer) return;
+  pendingSaveTimer = setTimeout(() => {
+    pendingSaveTimer = null;
+    const toSave = pendingStoreRef;
+    pendingStoreRef = null;
+    try {
+      if (toSave) writeStoreNow(toSave);
+    } catch (err) {
+      console.error("Error guardando data.json:", err.message || err);
+    }
+  }, 3000);
+}
+
+function flushStore() {
+  if (pendingSaveTimer) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  if (pendingStoreRef) {
+    const toSave = pendingStoreRef;
+    pendingStoreRef = null;
+    try {
+      writeStoreNow(toSave);
+    } catch (err) {
+      console.error("Error en flushStore:", err.message || err);
+    }
+  }
 }
 
 function ensureGroup(store, groupId, groupName = "") {
@@ -76,6 +121,8 @@ function ensureGroupConfig(store, groupId, groupName = "") {
         secretKey: "",
         env: "prod"
       },
+      licenseExpiresAt: null,
+      licenseWarnedAt: null,
       addedAt: Date.now()
     };
   }
@@ -93,6 +140,8 @@ function ensureGroupConfig(store, groupId, groupName = "") {
   }
   if (!cfg.redsys.terminal) cfg.redsys.terminal = "001";
   if (!cfg.redsys.env) cfg.redsys.env = "prod";
+  if (cfg.licenseExpiresAt === undefined) cfg.licenseExpiresAt = null;
+  if (cfg.licenseWarnedAt === undefined) cfg.licenseWarnedAt = null;
   return cfg;
 }
 
@@ -795,8 +844,35 @@ function syncHistoricalTradeStats(store) {
   return updated;
 }
 
+function recordUserRating(store, sellerIdentity, isPositive) {
+  if (!store || !sellerIdentity) return null;
+  const sellerId = {
+    key: sellerIdentity.key || sellerIdentity.phone || sellerIdentity.lid,
+    phone: cleanPhone(sellerIdentity.phone || ""),
+    lid: sellerIdentity.lid || "",
+    name: sellerIdentity.name || ""
+  };
+  if (!sellerId.key) return null;
+  const profile = updateUserProfile(store, sellerId, {});
+  if (!profile) return null;
+  if (isPositive) {
+    profile.ratingsPositive = (Number(profile.ratingsPositive) || 0) + 1;
+  } else {
+    profile.ratingsNegative = (Number(profile.ratingsNegative) || 0) + 1;
+  }
+  return profile;
+}
+
 function getUserTradeStats(store, userIdentity) {
-  const result = { purchases: 0, sales: 0, ticketsBought: 0, ticketsSold: 0 };
+  const result = {
+    purchases: 0,
+    sales: 0,
+    ticketsBought: 0,
+    ticketsSold: 0,
+    ratingsPositive: 0,
+    ratingsNegative: 0,
+    ratingPct: null
+  };
   if (!store || !userIdentity) return result;
 
   const profiles = ensureUserProfiles(store);
@@ -807,7 +883,13 @@ function getUserTradeStats(store, userIdentity) {
       result.sales += Number(profile.salesCount) || 0;
       result.ticketsBought += Number(profile.ticketsBought) || 0;
       result.ticketsSold += Number(profile.ticketsSold) || 0;
+      result.ratingsPositive += Number(profile.ratingsPositive) || 0;
+      result.ratingsNegative += Number(profile.ratingsNegative) || 0;
     }
+  }
+  const totalRatings = result.ratingsPositive + result.ratingsNegative;
+  if (totalRatings > 0) {
+    result.ratingPct = Math.round((result.ratingsPositive / totalRatings) * 100);
   }
   return result;
 }
@@ -824,6 +906,7 @@ module.exports = {
   DATA_FILE,
   loadStore,
   saveStore,
+  flushStore,
   ensureGroup,
   ensureGroupConfig,
   getGroupBrandName,
@@ -853,6 +936,7 @@ module.exports = {
   findUserProfile,
   recordCompletedTrade,
   syncHistoricalTradeStats,
+  recordUserRating,
   getUserTradeStats,
   setMemberVerified,
   recordInvite,

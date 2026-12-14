@@ -30,6 +30,7 @@ function createTelegramBridge({
   botName = "Masa Universitaria Bot",
   store,
   saveStore,
+  onUnauthorizedAccess = null,
   actions
 }) {
   const cleanToken = String(token || "").trim();
@@ -301,6 +302,15 @@ function createTelegramBridge({
     if (!rawText) return;
 
     if (!isAuthorizedUser(msg)) {
+      if (typeof onUnauthorizedAccess === "function") {
+        try {
+          onUnauthorizedAccess({
+            chatId,
+            username: (msg.from && msg.from.username) || "",
+            text: rawText
+          });
+        } catch (_) {}
+      }
       await sendMessage(chatId, "🔒 Acceso denegado. Este bot es privado del administrador.");
       return;
     }
@@ -598,6 +608,15 @@ function createTelegramBridge({
   async function handleDocument(msg) {
     const chatId = String(msg.chat.id);
     if (!isAuthorizedUser(msg)) {
+      if (typeof onUnauthorizedAccess === "function") {
+        try {
+          onUnauthorizedAccess({
+            chatId,
+            username: (msg.from && msg.from.username) || "",
+            text: `[documento: ${(msg.document && msg.document.file_name) || "archivo"}]`
+          });
+        } catch (_) {}
+      }
       await sendMessage(chatId, "🔒 Acceso denegado. Este bot es privado del administrador.");
       return;
     }
@@ -826,7 +845,8 @@ function createTelegramBridge({
     notifyConnected,
     notifyDisconnected,
     notifySale,
-    sendMessage
+    sendMessage,
+    sendDocumentBuffer
   };
 }
 
