@@ -2458,9 +2458,18 @@ async function handlePrivateMessage(rawMsg) {
     return;
   }
 
-  // 1a) Interactive Button Menu for Super Admin (694311723): "menu", "panel", "0", or guided prompts
-  if (isSuperAdmin(sender) && body) {
-    if (await adminMenu.handleTextReply(senderJid, body)) {
+  // 1a) Native WhatsApp Interactive Reply Buttons for Super Admin (694311723)
+  if (isSuperAdmin(sender)) {
+    const interactiveResp =
+      baileysApi && typeof baileysApi.getInteractiveResponse === "function"
+        ? baileysApi.getInteractiveResponse(rawMsg)
+        : null;
+    if (interactiveResp && interactiveResp.id) {
+      if (await adminMenu.handleButtonClick(senderJid, interactiveResp.id)) {
+        return;
+      }
+    }
+    if (body && (await adminMenu.handleTextReply(senderJid, body))) {
       return;
     }
   }
