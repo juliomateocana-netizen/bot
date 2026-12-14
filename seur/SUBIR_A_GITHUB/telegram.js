@@ -212,6 +212,33 @@ function createTelegramBridge({
     return Buffer.from(await res.arrayBuffer());
   }
 
+  async function editMessageText(chatId, messageId, htmlText, replyMarkup = null) {
+    if (!chatId || !messageId || !cleanToken) return null;
+    try {
+      const payload = {
+        chat_id: chatId,
+        message_id: messageId,
+        text: String(htmlText || "").slice(0, 4000),
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      };
+      if (replyMarkup) payload.reply_markup = replyMarkup;
+      return await tgRequest("editMessageText", payload);
+    } catch (err) {
+      // Ignore "message is not modified" harmless Telegram error
+      if (err && String(err.message || "").includes("message is not modified")) return null;
+      throw err;
+    }
+  }
+
+  async function answerCallbackQuery(callbackQueryId, text = "") {
+    if (!callbackQueryId || !cleanToken) return;
+    await tgRequest("answerCallbackQuery", {
+      callback_query_id: callbackQueryId,
+      text: text ? String(text).slice(0, 180) : undefined
+    }).catch(() => {});
+  }
+
   async function deleteMessageSafe(chatId, messageId) {
     if (!chatId || !messageId || !cleanToken) return;
     try {
@@ -263,6 +290,7 @@ function createTelegramBridge({
       `Solo autorizado para <b>@${escapeHtml(cleanAdminUsername)}</b>.`,
       ``,
       `📡 <b>CONEXIÓN WHATSAPP</b>`,
+      `• <code>/panel</code> — 🎛️ Panel completo con BOTONES clicables (se edita en el mismo mensaje)`,
       `• <code>/estado</code> — Estado del bot, WhatsApp, grupos y compras`,
       `• <code>/qr</code> — Envía el QR actual si WhatsApp no está vinculado`,
       `• <code>/reconectar</code> — Reinicia la conexión de WhatsApp sin borrar sesión`,
@@ -294,6 +322,271 @@ function createTelegramBridge({
       `• <code>/chatid</code> — Ver tu chat_id para fijarlo en Render`,
       `• <code>/help</code> — Mostrar este menú de comandos`
     ].join("\n");
+  }
+
+  function buildInlineMainPanel() {
+    const st = actions.getStatus();
+    const html =
+      `🎛️ <b>PANEL DE CONTROL — ${escapeHtml(botName)}</b>\n` +
+      `• WhatsApp: <b>${st.botStatus === "ready" ? "🟢 Conectado" : "🟡 " + escapeHtml(st.botStatus)}</b>\n` +
+      `• Grupos: <b>${st.groupCount}</b> · Compras abiertas: <b>${st.openEscrowsCount}</b>\n\n` +
+      `<i>Toca cualquier botón (el mensaje se edita sin enviar spam):</i>`;
+    const keyboard = {
+      inline_keyboard: [
+        [
+          { text: `📋 Grupos (${st.groupCount})`, callback_data: "p:groups" },
+          { text: `💳 Pendientes (${st.openEscrowsCount})`, callback_data: "p:pending" }
+        ],
+        [
+          { text: "💰 Ventas totales", callback_data: "p:sales" },
+          { text: "🚨 Sospechosos", callback_data: "p:susp" }
+        ],
+        [
+          { text: "✅ Verificar saludos", callback_data: "p:verifyall" },
+          { text: "📲 Enviar QR", callback_data: "p:qr" }
+        ],
+        [
+          { text: "🔄 Reconectar WA", callback_data: "p:reconnect" },
+          { text: "💾 Backup /logs", callback_data: "p:logs" }
+        ]
+      ]
+    };
+    return { html, keyboard };
+  }
+
+  function buildInlineGroupsPanel() {
+    const groups = actions.getPanelGroups ? actions.getPanelGroups() : [];
+    const rows = groups.slice(0, 12).map((g) => [
+      {
+        text: `#${g.index} ${g.enabled ? "🟢" : "🔴"} ${g.brandName.slice(0, 28)} (${g.paymentMethod})`,
+        callback_data: `p:grp:${g.index}`
+      }
+    ]);
+    rows.push([{ text: "⬅️ Volver al panel", callback_data: "p:main" }]);
+    const html =
+      groups.length === 0
+        ? "📋 <b>GRUPOS</b>\n<i>No hay grupos registrados todavía.</i>"
+        : `📋 <b>GESTIÓN DE GRUPOS (${groups.length})</b>\nToca un grupo para configurarlo:`;
+    return { html, keyboard: { inline_keyboard: rows } };
+  }
+
+  function buildInlineGroupDetailPanel(groupIndex) {
+    const groups = actions.getPanelGroups ? actions.getPanelGroups() : [];
+    const g = groups.find((x) => x.index === Number(groupIndex));
+    if (!g) return buildInlineGroupsPanel();
+
+    const html =
+      `🎛️ <b>GRUPO #${g.index} — ${escapeHtml(g.brandName)}</b>\n` +
+      `• Estado: <b>${g.enabled ? "🟢 Activo" : "🔴 Desactivado"}</b>\n` +
+      `• Licencia: <b>${escapeHtml(g.licenseLabel)}</b>\n` +
+      `• Admins locales: <code>${escapeHtml(g.adminsLabel)}</code>\n` +
+      `• Pago: <b>${escapeHtml(g.paymentMethod)}</b> · Comisión: <b>${g.commissionPct}%</b>\n` +
+      `• Redsys: <b>${g.redsysConfigured ? "🟢 Configurado" : "⚪ No"}</b>`;
+
+    const keyboard = {
+      inline_keyboard: [
+        [
+          { text: g.enabled ? "🔴 Desactivar bot" : "🟢 Activar bot", callback_data: `p:gtog:${g.index}` },
+          { text: "⏳ +30 días licencia", callback_data: `p:glic30:${g.index}` }
+        ],
+        [
+          { text: "♾️ Licencia ilimitada", callback_data: `p:glic0:${g.index}` },
+          { text: "🚪 Sacar bot del grupo", callback_data: `p:gleaveask:${g.index}` }
+        ],
+        [
+          { text: "📱 Bizum", callback_data: `p:gpay:${g.index}:bizum` },
+          { text: "🏦 Redsys", callback_data: `p:gpay:${g.index}:redsys` },
+          { text: "📱+🏦 Ambos", callback_data: `p:gpay:${g.index}:both` }
+        ],
+        [
+          { text: "💶 5%", callback_data: `p:gfee:${g.index}:5` },
+          { text: "💶 10%", callback_data: `p:gfee:${g.index}:10` },
+          { text: "💶 15%", callback_data: `p:gfee:${g.index}:15` }
+        ],
+        [
+          { text: "⬅️ Volver a grupos", callback_data: "p:groups" },
+          { text: "🏠 Menú", callback_data: "p:main" }
+        ]
+      ]
+    };
+    return { html, keyboard };
+  }
+
+  async function handleCallbackQuery(cq) {
+    const chatId = cq.message && cq.message.chat ? String(cq.message.chat.id) : "";
+    const messageId = cq.message ? cq.message.message_id : null;
+    const data = String(cq.data || "");
+
+    const fakeMsg = { chat: cq.message && cq.message.chat, from: cq.from };
+    if (!isAuthorizedUser(fakeMsg)) {
+      await answerCallbackQuery(cq.id, "🔒 Acceso denegado.");
+      return;
+    }
+    setAdminChatId(chatId);
+
+    const parts = data.split(":");
+    const action = parts[1] || "main";
+
+    if (action === "main") {
+      const { html, keyboard } = buildInlineMainPanel();
+      await editMessageText(chatId, messageId, html, keyboard);
+      await answerCallbackQuery(cq.id);
+      return;
+    }
+
+    if (action === "groups") {
+      const { html, keyboard } = buildInlineGroupsPanel();
+      await editMessageText(chatId, messageId, html, keyboard);
+      await answerCallbackQuery(cq.id);
+      return;
+    }
+
+    if (action === "grp") {
+      const { html, keyboard } = buildInlineGroupDetailPanel(parts[2]);
+      await editMessageText(chatId, messageId, html, keyboard);
+      await answerCallbackQuery(cq.id);
+      return;
+    }
+
+    if (action === "gtog" && actions.panelGroupAction) {
+      const msg = await actions.panelGroupAction({ type: "toggle", index: Number(parts[2]) });
+      const { html, keyboard } = buildInlineGroupDetailPanel(parts[2]);
+      await editMessageText(chatId, messageId, `${escapeHtml(msg)}\n\n${html}`, keyboard);
+      await answerCallbackQuery(cq.id, msg);
+      return;
+    }
+
+    if ((action === "glic30" || action === "glic0") && actions.panelGroupAction) {
+      const days = action === "glic30" ? 30 : 0;
+      const msg = await actions.panelGroupAction({ type: "license", index: Number(parts[2]), days });
+      const { html, keyboard } = buildInlineGroupDetailPanel(parts[2]);
+      await editMessageText(chatId, messageId, `${escapeHtml(msg)}\n\n${html}`, keyboard);
+      await answerCallbackQuery(cq.id, msg);
+      return;
+    }
+
+    if (action === "gpay" && actions.panelGroupAction) {
+      const msg = await actions.panelGroupAction({ type: "pay", index: Number(parts[2]), mode: parts[3] });
+      const { html, keyboard } = buildInlineGroupDetailPanel(parts[2]);
+      await editMessageText(chatId, messageId, `${escapeHtml(msg)}\n\n${html}`, keyboard);
+      await answerCallbackQuery(cq.id, msg);
+      return;
+    }
+
+    if (action === "gfee" && actions.panelGroupAction) {
+      const msg = await actions.panelGroupAction({ type: "fee", index: Number(parts[2]), pct: Number(parts[3]) });
+      const { html, keyboard } = buildInlineGroupDetailPanel(parts[2]);
+      await editMessageText(chatId, messageId, `${escapeHtml(msg)}\n\n${html}`, keyboard);
+      await answerCallbackQuery(cq.id, msg);
+      return;
+    }
+
+    if (action === "gleaveask") {
+      const idx = Number(parts[2]);
+      await editMessageText(
+        chatId,
+        messageId,
+        `⚠️ <b>¿Seguro que quieres sacar el bot del grupo #${idx} y borrarlo del panel?</b>`,
+        {
+          inline_keyboard: [
+            [
+              { text: "🚪 Sí, sacar bot", callback_data: `p:gleaveyes:${idx}` },
+              { text: "❌ Cancelar", callback_data: `p:grp:${idx}` }
+            ]
+          ]
+        }
+      );
+      await answerCallbackQuery(cq.id);
+      return;
+    }
+
+    if (action === "gleaveyes" && actions.panelGroupAction) {
+      const msg = await actions.panelGroupAction({ type: "leave", index: Number(parts[2]) });
+      const { html, keyboard } = buildInlineGroupsPanel();
+      await editMessageText(chatId, messageId, `${escapeHtml(msg)}\n\n${html}`, keyboard);
+      await answerCallbackQuery(cq.id, msg);
+      return;
+    }
+
+    if (action === "pending") {
+      const openList = actions.getOpenEscrowsCompact ? actions.getOpenEscrowsCompact() : [];
+      const rows = openList.slice(0, 10).map((e) => [
+        { text: `✅ Confirmar ${e.id} (${e.total} · ${e.buyer.slice(0, 16)})`, callback_data: `p:conf:${e.id}` }
+      ]);
+      rows.push([{ text: "⬅️ Volver al panel", callback_data: "p:main" }]);
+      const html = openList.length === 0
+        ? "✅ <b>No hay compras pendientes.</b>"
+        : `💳 <b>COMPRAS PENDIENTES (${openList.length})</b>\nToca una para confirmar y entregar el PDF:`;
+      await editMessageText(chatId, messageId, html, { inline_keyboard: rows });
+      await answerCallbackQuery(cq.id);
+      return;
+    }
+
+    if (action === "conf") {
+      const resText = await actions.confirmEscrow(parts[2]);
+      await answerCallbackQuery(cq.id, resText);
+      const { html, keyboard } = buildInlineMainPanel();
+      await editMessageText(chatId, messageId, `${escapeHtml(resText)}\n\n${html}`, keyboard);
+      return;
+    }
+
+    if (action === "sales") {
+      const text = actions.listSales("");
+      await editMessageText(chatId, messageId, escapeHtml(text).slice(0, 3900), {
+        inline_keyboard: [[{ text: "⬅️ Volver al panel", callback_data: "p:main" }]]
+      });
+      await answerCallbackQuery(cq.id);
+      return;
+    }
+
+    if (action === "susp") {
+      const text = actions.getSuspiciousReport();
+      await editMessageText(chatId, messageId, escapeHtml(text).slice(0, 3900), {
+        inline_keyboard: [[{ text: "⬅️ Volver al panel", callback_data: "p:main" }]]
+      });
+      await answerCallbackQuery(cq.id);
+      return;
+    }
+
+    if (action === "verifyall") {
+      const resText = await actions.verifyGreeting("todos");
+      await answerCallbackQuery(cq.id, resText);
+      const { html, keyboard } = buildInlineMainPanel();
+      await editMessageText(chatId, messageId, `${escapeHtml(resText)}\n\n${html}`, keyboard);
+      return;
+    }
+
+    if (action === "qr") {
+      await answerCallbackQuery(cq.id, "Comprobando QR...");
+      const st = actions.getStatus();
+      if (st.botStatus === "ready") {
+        await editMessageText(chatId, messageId, `✅ WhatsApp ya está conectado.`, {
+          inline_keyboard: [[{ text: "⬅️ Volver al panel", callback_data: "p:main" }]]
+        });
+      } else if (lastQrRaw) {
+        await sendQrToChat(chatId, lastQrRaw, "📲 Aquí tienes el QR actual:");
+      } else {
+        await actions.reconnectWhatsApp();
+      }
+      return;
+    }
+
+    if (action === "reconnect") {
+      await answerCallbackQuery(cq.id, "Reiniciando WhatsApp...");
+      await actions.reconnectWhatsApp();
+      const { html, keyboard } = buildInlineMainPanel();
+      await editMessageText(chatId, messageId, `🔄 Reconexión iniciada.\n\n${html}`, keyboard);
+      return;
+    }
+
+    if (action === "logs") {
+      await answerCallbackQuery(cq.id, "Generando backup...");
+      const backup = actions.exportFullBackupJson();
+      await sendDocumentBuffer(chatId, backup.buffer, backup.filename, "application/json", `💾 <b>Backup completo</b>`);
+      return;
+    }
+
+    await answerCallbackQuery(cq.id);
   }
 
   async function handleCommand(msg) {
@@ -345,6 +638,12 @@ function createTelegramBridge({
 
     if (wasUnknown && lastQrRaw && actions.getStatus().botStatus === "qr" && cmd !== "/qr") {
       await sendQrToChat(chatId, lastQrRaw, "⚠️ WhatsApp está esperando vinculación ahora mismo:");
+    }
+
+    if (cmd === "/panel" || cmd === "/botones") {
+      const { html, keyboard } = buildInlineMainPanel();
+      await sendMessage(chatId, html, { reply_markup: keyboard });
+      return;
     }
 
     if (cmd === "/help" || cmd === "/ayuda" || cmd === "/menu") {
@@ -656,6 +955,7 @@ function createTelegramBridge({
     try {
       await tgRequest("setMyCommands", {
         commands: [
+          { command: "panel", description: "🎛️ Panel interactivo con botones reales" },
           { command: "help", description: "Ver todos los comandos de admin" },
           { command: "estado", description: "Estado del bot y WhatsApp" },
           { command: "qr", description: "Enviar código QR actual de WhatsApp" },
@@ -684,7 +984,7 @@ function createTelegramBridge({
           {
             offset: pollingOffset,
             timeout: 25,
-            allowed_updates: ["message"]
+            allowed_updates: ["message", "callback_query"]
           },
           { timeoutMs: 35000 }
         );
@@ -694,7 +994,13 @@ function createTelegramBridge({
             if (typeof upd.update_id === "number") {
               pollingOffset = Math.max(pollingOffset, upd.update_id + 1);
             }
-            if (upd.message && upd.message.document) {
+            if (upd.callback_query) {
+              try {
+                await handleCallbackQuery(upd.callback_query);
+              } catch (err) {
+                console.error("[TELEGRAM] Error procesando botón callback:", err.message || err);
+              }
+            } else if (upd.message && upd.message.document) {
               try {
                 await handleDocument(upd.message);
               } catch (err) {

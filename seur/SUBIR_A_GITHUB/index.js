@@ -4107,6 +4107,85 @@ const telegramBridge = createTelegramBridge({
       return formatSalesListText(filterQuery);
     },
 
+    getPanelGroups() {
+      return getOrderedGroupEntries().map((e) => ({
+        index: e.index,
+        groupId: e.groupId,
+        brandName: e.brandName,
+        enabled: e.config.enabled,
+        paymentMethod: e.config.paymentMethod,
+        commissionPct: Math.round((e.config.commissionRate ?? 0.1) * 100),
+        redsysConfigured: isRedsysConfigured(e.config.redsys),
+        adminsLabel: e.config.admins.length > 0 ? e.config.admins.map((a) => `+${a}`).join(", ") : "Solo tú",
+        licenseLabel: e.config.licenseExpiresAt ? `Hasta ${formatDate(e.config.licenseExpiresAt)}` : "Ilimitada"
+      }));
+    },
+
+    getOpenEscrowsCompact() {
+      return Object.values(store.escrows || {})
+        .filter((e) =>
+          [
+            ESCROW_STATUS.WAITING_ADMIN_CONFIRM,
+            ESCROW_STATUS.WAITING_PROOF,
+            ESCROW_STATUS.TICKET_RECEIVED
+          ].includes(e.status)
+        )
+        .map((e) => ({
+          id: e.id,
+          total: e.pricing ? `${e.pricing.totalEur.toFixed(2)} €` : "-",
+          buyer: formatParty(e.buyer)
+        }));
+    },
+
+    async panelGroupAction({ type, index, days, mode, pct }) {
+      const entry = getOrderedGroupEntries().find((e) => e.index === Number(index));
+      if (!entry) return "❌ Grupo no encontrado.";
+      const { groupId, config, brandName } = entry;
+
+      if (type === "toggle") {
+        config.enabled = !config.enabled;
+        saveStore(store, { immediate: true });
+        return config.enabled ? `🟢 Bot activado en ${brandName}` : `🔴 Bot desactivado en ${brandName}`;
+      }
+      if (type === "license") {
+        if (days === 0) {
+          config.licenseExpiresAt = null;
+          config.licenseWarnedAt = null;
+          config.enabled = true;
+          saveStore(store, { immediate: true });
+          return `♾️ Licencia ilimitada en ${brandName}`;
+        }
+        const baseTs = config.licenseExpiresAt && config.licenseExpiresAt > Date.now() ? config.licenseExpiresAt : Date.now();
+        config.licenseExpiresAt = baseTs + days * 24 * 60 * 60 * 1000;
+        config.licenseWarnedAt = null;
+        config.enabled = true;
+        saveStore(store, { immediate: true });
+        return `⏳ +${days} días en ${brandName} (hasta ${formatDate(config.licenseExpiresAt)})`;
+      }
+      if (type === "pay") {
+        if ((mode === "redsys" || mode === "both") && !isRedsysConfigured(config.redsys)) {
+          return "⚠️ Configura Redsys primero para este grupo.";
+        }
+        config.paymentMethod = mode;
+        saveStore(store, { immediate: true });
+        return `💳 Método de pago cambiado a ${mode}`;
+      }
+      if (type === "fee") {
+        config.commissionRate = Number(pct) / 100;
+        saveStore(store, { immediate: true });
+        return `💶 Comisión cambiada al ${pct}%`;
+      }
+      if (type === "leave") {
+        if (sock && botStatus === "ready") {
+          try { await sock.groupLeave(groupId); } catch (_) {}
+        }
+        delete store.groups[groupId];
+        saveStore(store, { immediate: true });
+        return `🚪 Bot sacado de ${brandName}`;
+      }
+      return "OK";
+    },
+
     exportFullBackupJson() {
       const ticketsDir = path.join(DATA_DIR, "escrow_tickets");
       const escrowTickets = {};
