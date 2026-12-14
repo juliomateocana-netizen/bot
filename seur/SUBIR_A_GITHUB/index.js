@@ -3517,7 +3517,7 @@ async function startBot() {
       ? Browsers.macOS("Chrome")
       : ["Ubuntu", "Chrome", "20.0.04"];
 
-    sock = makeWASocket({
+    const mySock = makeWASocket({
       version,
       auth: state,
       logger: pino({ level: "silent" }),
@@ -3526,6 +3526,7 @@ async function startBot() {
       markOnlineOnConnect: false,
       keepAliveIntervalMs: 25000,
       connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
       retryRequestDelayMs: 2000,
       getMessage: async (key) => {
         if (key && key.id && pollMessageStore.has(key.id)) {
@@ -3534,11 +3535,13 @@ async function startBot() {
         return undefined;
       }
     });
+    sock = mySock;
 
-    sock.ev.on("creds.update", saveCreds);
+    mySock.ev.on("creds.update", saveCreds);
 
     // Learn LID <-> Phone mappings automatically from WhatsApp contacts sync
     const ingestContacts = (contacts) => {
+      if (sock !== mySock) return;
       for (const c of contacts || []) {
         const pJid = (c.jid && String(c.jid).endsWith("@s.whatsapp.net") && c.jid) ||
           (c.id && String(c.id).endsWith("@s.whatsapp.net") && c.id) || "";
@@ -3549,10 +3552,13 @@ async function startBot() {
         }
       }
     };
-    sock.ev.on("contacts.upsert", ingestContacts);
-    sock.ev.on("contacts.update", ingestContacts);
+    mySock.ev.on("contacts.upsert", ingestContacts);
+    mySock.ev.on("contacts.update", ingestContacts);
 
-    sock.ev.on("connection.update", async (update) => {
+    mySock.ev.on("connection.update", async (update) => {
+      // Ignore stale events from any previously replaced socket (prevents reconnect loops!)
+      if (sock !== mySock) return;
+
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -3568,15 +3574,20 @@ async function startBot() {
       if (connection === "open") {
         botStatus = "ready";
         latestQrDataUrl = "";
-        console.log(`${BOT_NAME} conectado con Baileys (bajo consumo RAM).`);
-        console.log(`Admin Compra Segura: +${ESCROW_ADMIN_PHONE}`);
-        console.log("Comandos activos: !help, !compra, !sospechosos, !reportar, !fiable, !limpiar, !verify");
-        telegramBridge.notifyConnected(getBotPhoneDigits()).catch(() => {});
-        if (!profileConfiguredOnce) {
-          profileConfiguredOnce = true;
-          await configureBotProfile();
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
         }
-        await syncAllGroups();
+        console.log(`${BOT_NAME} conectado con Baileys (sesión estable).`);
+        console.log(`Admin Compra Segura: +${ESCROW_ADMIN_PHONE}`);
+        console.log("Comandos activos: !help, !yo, !compra, !sospechosos, !reportar, !fiable, !limpiar, !verify");
+        telegramBridge.notifyConnected(getBotPhoneDigits()).catch(() => {});
+        // Delay group sync slightly so WhatsApp completes initial key/creds handshake cleanly
+        setTimeout(() => {
+          if (sock === mySock && botStatus === "ready") {
+            syncAllGroups().catch((err) => console.error("Error sincronizando grupos:", err.message || err));
+          }
+        }, 8000);
       }
 
       if (connection === "close") {
@@ -3584,19 +3595,21 @@ async function startBot() {
           lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
             ? lastDisconnect.error.output.statusCode
             : 0;
+        const errMsg = (lastDisconnect && lastDisconnect.error && lastDisconnect.error.message) || "";
         const loggedOut = statusCode === DisconnectReason.loggedOut;
         const isConflict = statusCode === 440;
         botStatus = loggedOut ? "logged_out" : "reconnecting";
-        console.log(`Conexión cerrada (código ${statusCode}). ${loggedOut ? "Sesión cerrada." : "Reconectando..."}`);
+        console.log(`Conexión cerrada (código ${statusCode}${errMsg ? `: ${errMsg}` : ""}). ${loggedOut ? "Sesión cerrada por WhatsApp." : "Reconectando sin borrar sesión..."}`);
         telegramBridge.notifyDisconnected({ loggedOut, statusCode }).catch(() => {});
 
+        // ONLY wipe auth credentials on genuine 401 loggedOut (never on 408/428/440/515/500)
         if (loggedOut) {
           try {
             fs.rmSync(AUTH_DIR, { recursive: true, force: true });
           } catch (_) {}
         }
 
-        const delayMs = isConflict ? 10000 : 3500;
+        const delayMs = isConflict ? 15000 : (loggedOut ? 4000 : 5000);
         if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = setTimeout(() => {
           startBot().catch((err) => console.error("Error reconectando:", err.message || err));
