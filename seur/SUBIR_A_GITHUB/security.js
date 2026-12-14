@@ -73,8 +73,8 @@ function createSecurityGuard({ onAlert }) {
   const IP_BLOCK_MS = 15 * 60 * 1000;
 
   const WA_WINDOW_MS = 10 * 1000;
-  const WA_MAX_MSGS = 12;
-  const WA_BLOCK_MS = 15 * 60 * 1000;
+  const WA_MAX_MSGS = 25;
+  const WA_BLOCK_MS = 10 * 60 * 1000;
 
   function triggerAlert({ key, type, source, details }) {
     const now = Date.now();

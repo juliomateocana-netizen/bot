@@ -152,6 +152,25 @@ const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __d
 const AUTH_DIR = path.join(DATA_DIR, "baileys_auth_v7");
 const PORT = Number(process.env.PORT || 3000);
 const FAKE_TICKET_BAN_THRESHOLD = 7;
+const PROCESS_STARTED_AT = Date.now();
+
+// Capture live server logs (last 200 entries) so /admin mobile web shows real-time Render logs
+const liveServerLogs = [];
+function pushServerLog(level, args) {
+  const text = args
+    .map((a) => (typeof a === "string" ? a : a instanceof Error ? a.message : (() => { try { return JSON.stringify(a); } catch (_) { return String(a); } })()))
+    .join(" ")
+    .slice(0, 500);
+  if (!text.trim() || text.includes("▄") || text.includes("▀")) return; // skip huge ASCII QR art
+  liveServerLogs.push({ ts: Date.now(), level, text });
+  if (liveServerLogs.length > 200) liveServerLogs.shift();
+}
+const _origLog = console.log.bind(console);
+const _origWarn = console.warn.bind(console);
+const _origError = console.error.bind(console);
+console.log = (...args) => { pushServerLog("info", args); _origLog(...args); };
+console.warn = (...args) => { pushServerLog("warn", args); _origWarn(...args); };
+console.error = (...args) => { pushServerLog("error", args); _origError(...args); };
 
 const store = ensureEscrowStore(loadStore());
 if (syncHistoricalTradeStats(store) > 0) {
@@ -447,11 +466,26 @@ function isEscrowAdmin(identity) {
     return true;
   }
   const phone = cleanPhone(identity.phone || (identity.lid && lidToPhoneCache.get(identity.lid)) || "");
-  if (!phone) return false;
-  return (
-    phone === ESCROW_ADMIN_PHONE ||
-    (phone.length >= 9 && (phone.endsWith(ESCROW_ADMIN_PHONE) || ESCROW_ADMIN_PHONE.endsWith(phone)))
-  );
+  if (phone) {
+    if (
+      phone === ESCROW_ADMIN_PHONE ||
+      (phone.length >= 9 && (phone.endsWith(ESCROW_ADMIN_PHONE) || ESCROW_ADMIN_PHONE.endsWith(phone)))
+    ) {
+      if (identity.lid) cacheLidPhone(identity.lid, ESCROW_ADMIN_PHONE);
+      return true;
+    }
+  }
+  // Fallback: check persisted userProfiles for admin's LID mapping across restarts
+  if (identity.lid && store && store.userProfiles) {
+    for (const p of Object.values(store.userProfiles)) {
+      if (!p || p.lid !== identity.lid || !p.phone) continue;
+      if (phonesMatch(p.phone, ESCROW_ADMIN_PHONE)) {
+        cacheLidPhone(identity.lid, ESCROW_ADMIN_PHONE);
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function isSuperAdmin(identity) {
@@ -3554,6 +3588,11 @@ async function startBot() {
         const remoteJid = rawMsg.key.remoteJid;
         if (!remoteJid || remoteJid === "status@broadcast") continue;
 
+        const previewText = getMessageText(rawMsg);
+        if (previewText && (previewText.startsWith("!") || /^(menu|menú|panel|admin|hola)$/i.test(previewText))) {
+          console.log(`[MSG IN] chat=${remoteJid} participant=${rawMsg.key.participant || "-"} text="${previewText.slice(0, 60)}"`);
+        }
+
         if (isGroupJid(remoteJid)) {
           await handleGroupMessage(rawMsg);
         } else {
@@ -3824,35 +3863,228 @@ const webAdminHandler = createWebAdminHandler({
   botName: BOT_NAME,
   securityGuard,
   exportFullBackupJson: buildFullBackupExport,
+  onWebAction: async ({ action, groupIndex, escrowId }) => {
+    if (action === "toggle_group") {
+      const entry = getOrderedGroupEntries().find((e) => e.index === Number(groupIndex));
+      if (!entry) return "Grupo no encontrado";
+      entry.config.enabled = !entry.config.enabled;
+      saveStore(store, { immediate: true });
+      return entry.config.enabled ? `Activado ${entry.brandName}` : `Desactivado ${entry.brandName}`;
+    }
+    if (action === "lic30_group") {
+      const entry = getOrderedGroupEntries().find((e) => e.index === Number(groupIndex));
+      if (!entry) return "Grupo no encontrado";
+      const baseTs = entry.config.licenseExpiresAt && entry.config.licenseExpiresAt > Date.now() ? entry.config.licenseExpiresAt : Date.now();
+      entry.config.licenseExpiresAt = baseTs + 30 * 24 * 60 * 60 * 1000;
+      entry.config.licenseWarnedAt = null;
+      entry.config.enabled = true;
+      saveStore(store, { immediate: true });
+      return `+30 días en ${entry.brandName}`;
+    }
+    if (action === "lic0_group") {
+      const entry = getOrderedGroupEntries().find((e) => e.index === Number(groupIndex));
+      if (!entry) return "Grupo no encontrado";
+      entry.config.licenseExpiresAt = null;
+      entry.config.licenseWarnedAt = null;
+      entry.config.enabled = true;
+      saveStore(store, { immediate: true });
+      return `Licencia ilimitada en ${entry.brandName}`;
+    }
+    if (action === "confirm_escrow") {
+      const escrow = getEscrowById(store, escrowId);
+      if (!escrow) return "Compra no encontrada";
+      escrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
+      const ok = await confirmEscrowPayment(escrow, "");
+      return ok ? `Confirmada ${escrow.id}` : `Error confirmando ${escrow.id}`;
+    }
+    return "OK";
+  },
   getDashboardData: () => {
+    const now = Date.now();
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayTs = todayStart.getTime();
+    const weekTs = now - 7 * 24 * 60 * 60 * 1000;
+
     const sales = getSalesLog(store, "");
     let totalVolumeEur = 0;
     let totalFeesEur = 0;
-    for (const s of sales) {
-      totalVolumeEur += Number(s.totalEur) || 0;
-      totalFeesEur += Number(s.feeEur) || 0;
-    }
-    const openEscrowsCount = Object.values(store.escrows || {}).filter((e) =>
-      [ESCROW_STATUS.WAITING_TICKET, ESCROW_STATUS.TICKET_RECEIVED, ESCROW_STATUS.WAITING_PROOF, ESCROW_STATUS.WAITING_ADMIN_CONFIRM].includes(e.status)
-    ).length;
+    let totalTickets = 0;
+    let todaySalesCount = 0;
+    let todayVolumeEur = 0;
+    let weekSalesCount = 0;
+    let weekVolumeEur = 0;
+    const salesByGroup = new Map();
 
-    return {
-      botStatus,
-      totalVolumeEur,
-      totalFeesEur,
-      totalSalesCount: sales.length,
-      openEscrowsCount,
-      groups: getOrderedGroupEntries().map((e) => ({
+    // Build 7-day chart buckets
+    const dailyBuckets = [];
+    for (let d = 6; d >= 0; d--) {
+      const dt = new Date(todayTs - d * 24 * 60 * 60 * 1000);
+      const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+      const label = `${String(dt.getDate()).padStart(2, "0")}/${String(dt.getMonth() + 1).padStart(2, "0")}`;
+      dailyBuckets.push({ key, label, count: 0, volume: 0, fees: 0 });
+    }
+    const bucketMap = new Map(dailyBuckets.map((b) => [b.key, b]));
+
+    for (const s of sales) {
+      const vol = Number(s.totalEur) || 0;
+      const fee = Number(s.feeEur) || 0;
+      const qty = Number(s.quantity) || 1;
+      const ts = s.completedAt || 0;
+
+      totalVolumeEur += vol;
+      totalFeesEur += fee;
+      totalTickets += qty;
+
+      if (ts >= todayTs) {
+        todaySalesCount += 1;
+        todayVolumeEur += vol;
+      }
+      if (ts >= weekTs) {
+        weekSalesCount += 1;
+        weekVolumeEur += vol;
+      }
+
+      const gKey = s.groupName || "Grupo";
+      if (!salesByGroup.has(gKey)) salesByGroup.set(gKey, { count: 0, volume: 0, fees: 0 });
+      const gs = salesByGroup.get(gKey);
+      gs.count += 1;
+      gs.volume += vol;
+      gs.fees += fee;
+
+      if (ts > 0) {
+        const dt = new Date(ts);
+        const k = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+        const b = bucketMap.get(k);
+        if (b) {
+          b.count += 1;
+          b.volume += vol;
+          b.fees += fee;
+        }
+      }
+    }
+
+    const allEscrows = Object.values(store.escrows || {}).filter(Boolean);
+    const openEscrows = allEscrows
+      .filter((e) =>
+        [ESCROW_STATUS.WAITING_TICKET, ESCROW_STATUS.TICKET_RECEIVED, ESCROW_STATUS.WAITING_PROOF, ESCROW_STATUS.WAITING_ADMIN_CONFIRM].includes(e.status)
+      )
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .map((e) => ({
+        id: e.id,
+        status: e.status,
+        groupName: getGroupBrandName(store, e.sourceGroupId, e.sourceGroupName),
+        buyer: formatParty(e.buyer),
+        seller: formatParty(e.seller),
+        quantity: e.quantity || 1,
+        totalEur: e.pricing ? e.pricing.totalEur : 0,
+        eventName: (e.eventInfo && e.eventInfo.eventName) || "",
+        eventDate: (e.eventInfo && e.eventInfo.eventDate) || "",
+        createdAt: e.createdAt || 0
+      }));
+
+    const disputedEscrows = allEscrows
+      .filter((e) => e.disputed)
+      .sort((a, b) => (b.disputedAt || b.completedAt || 0) - (a.disputedAt || a.completedAt || 0))
+      .map((e) => ({
+        id: e.id,
+        groupName: getGroupBrandName(store, e.sourceGroupId, e.sourceGroupName),
+        buyer: formatParty(e.buyer),
+        seller: formatParty(e.seller),
+        reason: e.disputeReason || "Pendiente de explicación",
+        totalEur: e.pricing ? e.pricing.totalEur : 0,
+        disputedAt: e.disputedAt || e.completedAt || 0
+      }));
+
+    const groups = getOrderedGroupEntries().map((e) => {
+      const membersObj = (e.group && e.group.members) || {};
+      const memberValues = Object.values(membersObj).filter(Boolean);
+      const pendingGreetings = memberValues.filter((m) => m.verifiedGreeting === false).length;
+      const gStats = salesByGroup.get(e.brandName) || { count: 0, volume: 0, fees: 0 };
+      const daysLeft = e.config.licenseExpiresAt
+        ? Math.ceil((e.config.licenseExpiresAt - now) / (24 * 60 * 60 * 1000))
+        : null;
+      return {
         index: e.index,
+        groupId: e.groupId,
+        waName: (e.group && e.group.name) || e.groupId,
         brandName: e.brandName,
         enabled: e.config.enabled,
+        memberCount: memberValues.length,
+        pendingGreetings,
         commissionPct: Math.round((e.config.commissionRate ?? 0.1) * 100),
         adminsLabel: e.config.admins.length > 0 ? e.config.admins.map((a) => `+${a}`).join(", ") : "Solo tú",
         bizumsLabel: e.config.bizumNumbers.length > 0 ? e.config.bizumNumbers.join(", ") : BIZUM_NUMBERS.join(", "),
-        licenseLabel: e.config.licenseExpiresAt ? `Hasta ${formatDate(e.config.licenseExpiresAt)}` : "Ilimitada"
-      })),
-      recentSales: sales.slice(-10).reverse(),
-      securityEvents: securityGuard.getRecentEvents()
+        welcomeCustom: Boolean(e.config.welcomeMessage),
+        licenseLabel: e.config.licenseExpiresAt
+          ? `${daysLeft >= 0 ? `${daysLeft}d` : "Caducada"} (${formatDate(e.config.licenseExpiresAt)})`
+          : "Ilimitada",
+        salesCount: gStats.count,
+        salesVolume: gStats.volume,
+        salesFees: gStats.fees
+      };
+    });
+
+    const profiles = Object.values(store.userProfiles || {})
+      .filter(Boolean)
+      .map((p) => {
+        const st = getUserTradeStats(store, p);
+        return {
+          name: p.name || "Sin nombre",
+          phone: p.phone ? `+${p.phone}` : p.key,
+          instagram: p.instagram || "",
+          device: p.device || "",
+          purchases: st.purchases,
+          sales: st.sales,
+          ratingPct: st.ratingPct,
+          ratingsPositive: st.ratingsPositive,
+          ratingsNegative: st.ratingsNegative,
+          banned: Boolean(isBlacklisted(store, p)),
+          lastSeenAt: p.lastSeenAt || 0
+        };
+      })
+      .sort((a, b) => (b.sales + b.purchases) - (a.sales + a.purchases) || b.lastSeenAt - a.lastSeenAt)
+      .slice(0, 120);
+
+    const blacklist = Object.values(store.blacklist || {})
+      .filter(Boolean)
+      .map((b) => ({
+        phone: b.phone ? `+${b.phone}` : b.key,
+        name: b.name || "",
+        reason: b.reason || "Sin motivo",
+        addedAt: b.addedAt || 0
+      }));
+
+    const memMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+
+    return {
+      botStatus,
+      botPhone: getBotPhoneDigits(),
+      uptimeMs: now - PROCESS_STARTED_AT,
+      memMb,
+      nodeVersion: process.version,
+      telegramConfigured: Boolean(TELEGRAM_BOT_TOKEN),
+      telegramLinked: Boolean(TELEGRAM_ADMIN_CHAT_ID || (store && store.telegramAdminChatId)),
+      stripeConfigured: Boolean(getStripeKey()),
+      usedTicketsCount: Array.isArray(store.usedTickets) ? store.usedTickets.length : 0,
+      totalVolumeEur,
+      totalFeesEur,
+      totalSalesCount: sales.length,
+      totalTickets,
+      todaySalesCount,
+      todayVolumeEur,
+      weekSalesCount,
+      weekVolumeEur,
+      dailyBuckets,
+      openEscrows,
+      disputedEscrows,
+      groups,
+      allSales: sales.slice(-60).reverse(),
+      profiles,
+      totalProfilesCount: Object.keys(store.userProfiles || {}).length,
+      blacklist,
+      securityEvents: securityGuard.getRecentEvents().slice().reverse(),
+      serverLogs: liveServerLogs.slice(-120).reverse()
     };
   }
 });

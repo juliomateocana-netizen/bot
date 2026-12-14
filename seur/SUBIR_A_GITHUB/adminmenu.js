@@ -11,14 +11,9 @@ function createAdminMenuController({
   sendPrivatePoll,
   formatDate,
   formatParty,
-  isRedsysConfigured,
-  encryptSecret,
-  secretSeed,
-  getPublicBaseUrl,
   getOrderedGroupEntries,
   normalizePhoneWithCountry,
   phonesMatch,
-  maskSecret,
   BIZUM_NUMBERS,
   ESCROW_STATUS,
   getEscrowById,
@@ -418,47 +413,6 @@ function createAdminMenuController({
       return true;
     }
 
-    if (chosen.id === "grp_redsys") {
-      setPrompt(chatJid, { action: "REDSYS_FUC", groupId, data: {} });
-      await sendPromptMessage(chatJid, `🏦 *Redsys ${brandName} (Paso 1/4)*\nEscribe el *FUC / Código de Comercio* (9 dígitos):`, { id: "open_group", groupId, label: "❌ Cancelar" });
-      return true;
-    }
-
-    if (chosen.id === "set_redsys_env") {
-      const d = chosen.redsysData || {};
-      config.redsys = {
-        merchantCode: d.merchantCode,
-        terminal: String(d.terminal || "001").padStart(3, "0"),
-        secretKey: encryptSecret(d.secretKey, secretSeed),
-        env: chosen.env
-      };
-      config.paymentMethod = "redsys";
-      saveStore(store, { immediate: true });
-      await showGroupDetailMenu(chatJid, groupId, `🏦 Redsys guardado (${chosen.env}, clave cifrada AES-256).`);
-      return true;
-    }
-
-    if (chosen.id === "grp_paymethod") {
-      await sendMenuPoll(chatJid, `💳 Método de pago para ${brandName.slice(0, 28)}:`, [
-        { id: "set_pay", groupId, mode: "bizum", label: "📱 Solo Bizum" },
-        { id: "set_pay", groupId, mode: "redsys", label: "🏦 Solo Redsys (tarjeta)" },
-        { id: "set_pay", groupId, mode: "both", label: "📱+🏦 Ambos (Bizum + Redsys)" },
-        { id: "open_group", groupId, label: "⬅️ Volver al grupo" }
-      ]);
-      return true;
-    }
-
-    if (chosen.id === "set_pay") {
-      if ((chosen.mode === "redsys" || chosen.mode === "both") && !isRedsysConfigured(config.redsys)) {
-        await showGroupDetailMenu(chatJid, groupId, "⚠️ Primero configura la pasarela Redsys en este grupo.");
-      } else {
-        config.paymentMethod = chosen.mode;
-        saveStore(store, { immediate: true });
-        await showGroupDetailMenu(chatJid, groupId, `💳 Método cambiado a *${chosen.mode}*.`);
-      }
-      return true;
-    }
-
     if (chosen.id === "grp_commission") {
       await sendMenuPoll(chatJid, `💶 Comisión de gestión para ${brandName.slice(0, 28)}:`, [
         { id: "set_comm", groupId, rate: 0.05, label: "5%" },
@@ -613,36 +567,8 @@ function createAdminMenuController({
       clearPrompt(chatJid);
       const nums = body.split(",").map((s) => s.trim()).filter(Boolean);
       config.bizumNumbers = nums;
-      if (config.paymentMethod !== "both") config.paymentMethod = "bizum";
       saveStore(store, { immediate: true });
       await showGroupDetailMenu(chatJid, groupId, `📱 Bizums guardados: ${nums.join(", ")}`);
-      return true;
-    }
-
-    if (p.action === "REDSYS_FUC") {
-      setPrompt(chatJid, { action: "REDSYS_TERMINAL", groupId, data: { merchantCode: body.trim() } });
-      await sendPromptMessage(chatJid, `🏦 *Redsys ${brandName} (Paso 2/4)*\nEscribe el *Terminal* (ej: \`001\`):`, { id: "open_group", groupId, label: "❌ Cancelar" });
-      return true;
-    }
-
-    if (p.action === "REDSYS_TERMINAL") {
-      setPrompt(chatJid, { action: "REDSYS_KEY", groupId, data: { ...p.data, terminal: body.trim() } });
-      await sendPromptMessage(chatJid, `🏦 *Redsys ${brandName} (Paso 3/4)*\nEscribe la *Clave Secreta SHA-256 en Base64*:`, { id: "open_group", groupId, label: "❌ Cancelar" });
-      return true;
-    }
-
-    if (p.action === "REDSYS_KEY") {
-      if (Buffer.from(body.trim(), "base64").length !== 24) {
-        await sendPromptMessage(chatJid, "❌ Clave Base64 inválida (debe decodificar a 24 bytes). Envíala de nuevo:", { id: "open_group", groupId, label: "❌ Cancelar" });
-        return true;
-      }
-      const redsysData = { ...p.data, secretKey: body.trim() };
-      clearPrompt(chatJid);
-      await sendMenuPoll(chatJid, `🏦 Redsys ${brandName.slice(0, 24)} (Paso 4/4):`, [
-        { id: "set_redsys_env", groupId, env: "prod", redsysData, label: "🟢 Producción (pagos reales)" },
-        { id: "set_redsys_env", groupId, env: "test", redsysData, label: "🧪 Pruebas (entorno test)" },
-        { id: "open_group", groupId, label: "❌ Cancelar" }
-      ]);
       return true;
     }
 
