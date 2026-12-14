@@ -11,6 +11,14 @@ const {
   loadStore,
   saveStore,
   ensureGroup,
+  ensureGroupConfig,
+  getGroupBrandName,
+  phonesMatch,
+  getGroupAdminPhones,
+  isPhoneGroupAdmin,
+  getGroupsManagedByPhone,
+  recordSaleLog,
+  getSalesLog,
   cleanPhone,
   normalizeMemberDefaults,
   upsertMember,
@@ -82,6 +90,12 @@ const {
   formatInterestedBuyersDm
 } = require("./matchmaker");
 const { createTelegramBridge } = require("./telegram");
+const {
+  isRedsysConfigured,
+  buildRedsysPaymentPayload,
+  decodeRedsysParameters,
+  verifyRedsysNotification
+} = require("./redsys");
 
 const GROUP_NAME_FILTER = (process.env.GROUP_NAME || "").trim().toLowerCase();
 const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS || 3) * 1000;
@@ -150,6 +164,135 @@ const server = http.createServer(async (req, res) => {
         telegramLinked: Boolean(TELEGRAM_ADMIN_CHAT_ID || (store && store.telegramAdminChatId))
       })
     );
+    return;
+  }
+
+  // Redsys payment launch page: /redsys-pay/CS-1 -> auto-submits signed HMAC_SHA256_V1 form to Redsys
+  if (urlPath.startsWith("/redsys-pay/")) {
+    const escrowId = decodeURIComponent(urlPath.slice(12)).trim().toUpperCase();
+    const escrow = getEscrowById(store, escrowId);
+    const groupCfg = escrow && escrow.sourceGroupId ? ensureGroupConfig(store, escrow.sourceGroupId, escrow.sourceGroupName) : null;
+    const brandName = escrow ? getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName || BOT_NAME) : BOT_NAME;
+
+    if (
+      !escrow ||
+      ![ESCROW_STATUS.TICKET_RECEIVED, ESCROW_STATUS.WAITING_PROOF].includes(escrow.status) ||
+      !groupCfg ||
+      !isRedsysConfigured(groupCfg.redsys)
+    ) {
+      res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${brandName}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h2>❌ Este enlace de pago Redsys ya no está activo o ya fue completado.</h2></body></html>`
+      );
+      return;
+    }
+
+    try {
+      const payload = buildRedsysPaymentPayload({
+        escrow,
+        redsysCfg: groupCfg.redsys,
+        baseUrl: getPublicBaseUrl(),
+        brandName
+      });
+      escrow.redsysOrder = payload.order;
+      saveStore(store);
+
+      const safeAction = payload.actionUrl.replace(/"/g, "&quot;");
+      const safeParams = payload.Ds_MerchantParameters.replace(/"/g, "&quot;");
+      const safeSig = payload.Ds_Signature.replace(/"/g, "&quot;");
+
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Pago Seguro Redsys — ${brandName}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}button{background:#22c55e;color:#052e16;border:none;padding:12px 24px;border-radius:8px;font-weight:700;font-size:1rem;cursor:pointer;margin-top:16px;}</style></head><body><h2>🔒 Redirigiendo a la pasarela segura Redsys…</h2><p>${brandName} · Compra ${escrow.id} · ${(escrow.pricing ? escrow.pricing.totalEur : 0).toFixed(2)} €</p><form id="redsysForm" method="POST" action="${safeAction}"><input type="hidden" name="Ds_SignatureVersion" value="${payload.Ds_SignatureVersion}" /><input type="hidden" name="Ds_MerchantParameters" value="${safeParams}" /><input type="hidden" name="Ds_Signature" value="${safeSig}" /><button type="submit">Continuar al pago</button></form><script>document.getElementById("redsysForm").submit();</script></body></html>`
+      );
+    } catch (err) {
+      console.error("Error generando formulario Redsys:", err.message || err);
+      res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Error Redsys</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h2>❌ Error configurando Redsys: ${String(err.message || err).replace(/</g, "&lt;")}</h2></body></html>`
+      );
+    }
+    return;
+  }
+
+  if (urlPath === "/redsys-ok") {
+    const escrowParam = (parsedUrl.searchParams.get("escrow") || "").trim().toUpperCase();
+    const escrow = escrowParam ? getEscrowById(store, escrowParam) : null;
+    const brandName = escrow ? getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName || BOT_NAME) : BOT_NAME;
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(
+      `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Pago completado — ${brandName}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h1 style="color:#4ade80;">✅ ¡Pago recibido!</h1><p>En cuanto Redsys confirme la operación (unos segundos), recibirás tu entrada en PDF por WhatsApp automáticamente.</p></body></html>`
+    );
+    return;
+  }
+
+  if (urlPath === "/redsys-webhook" && req.method === "POST") {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      try {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        const formParams = new URLSearchParams(rawBody);
+        const merchantParametersB64 = formParams.get("Ds_MerchantParameters") || "";
+        const signatureB64 = formParams.get("Ds_Signature") || "";
+
+        if (!merchantParametersB64 || !signatureB64) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("Missing Redsys fields");
+          return;
+        }
+
+        const decoded = decodeRedsysParameters(merchantParametersB64);
+        const escrowIdFromData = decodeURIComponent(String(decoded.Ds_MerchantData || decoded.DS_MERCHANTDATA || "")).trim().toUpperCase();
+        const orderFromData = String(decoded.Ds_Order || decoded.DS_ORDER || "").trim();
+
+        let escrow = escrowIdFromData ? getEscrowById(store, escrowIdFromData) : null;
+        if (!escrow && orderFromData) {
+          escrow = Object.values(store.escrows || {}).find((e) => e && e.redsysOrder === orderFromData) || null;
+        }
+
+        if (!escrow) {
+          console.error("[REDSYS] Webhook recibido para compra no encontrada:", escrowIdFromData || orderFromData);
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("OK");
+          return;
+        }
+
+        const groupCfg = ensureGroupConfig(store, escrow.sourceGroupId, escrow.sourceGroupName);
+        if (!groupCfg || !isRedsysConfigured(groupCfg.redsys)) {
+          console.error("[REDSYS] Grupo sin Redsys configurado:", escrow.sourceGroupId);
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("Redsys not configured");
+          return;
+        }
+
+        const verification = verifyRedsysNotification({
+          merchantParametersB64,
+          signatureB64,
+          secretKeyBase64: groupCfg.redsys.secretKey
+        });
+
+        if (!verification.valid) {
+          console.error(`[REDSYS] Firma inválida para ${escrow.id}`);
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("Invalid signature");
+          return;
+        }
+
+        if (verification.authorized) {
+          await completeEscrowByRedsys(escrow, verification);
+        } else {
+          console.log(`[REDSYS] Pago no autorizado para ${escrow.id} (Ds_Response=${verification.responseCode})`);
+        }
+
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("OK");
+      } catch (err) {
+        console.error("Error en /redsys-webhook:", err.message || err);
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("Error");
+      }
+    });
     return;
   }
 
@@ -394,6 +537,494 @@ function isEscrowAdmin(identity) {
     phone === ESCROW_ADMIN_PHONE ||
     (phone.length >= 9 && (phone.endsWith(ESCROW_ADMIN_PHONE) || ESCROW_ADMIN_PHONE.endsWith(phone)))
   );
+}
+
+function isSuperAdmin(identity) {
+  return isEscrowAdmin(identity);
+}
+
+function getIdentityResolvedPhone(identity) {
+  if (!identity) return "";
+  return cleanPhone(identity.phone || (identity.lid && lidToPhoneCache.get(identity.lid)) || "");
+}
+
+function isGroupOwnerOrAdmin(groupId, identity) {
+  if (!identity) return false;
+  if (isSuperAdmin(identity)) return true;
+  if (!groupId) return false;
+  const phone = getIdentityResolvedPhone(identity);
+  if (!phone) return false;
+  return isPhoneGroupAdmin(store, groupId, phone);
+}
+
+function getManagedGroupIdsForIdentity(identity) {
+  if (!identity) return [];
+  if (isSuperAdmin(identity)) return Object.keys(store.groups || {});
+  const phone = getIdentityResolvedPhone(identity);
+  if (!phone) return [];
+  return getGroupsManagedByPhone(store, phone);
+}
+
+function getNotificationAdminsForGroup(groupId) {
+  const localAdmins = groupId ? getGroupAdminPhones(store, groupId) : [];
+  if (localAdmins.length > 0) return localAdmins;
+  return ESCROW_ADMIN_PHONE ? [ESCROW_ADMIN_PHONE] : [];
+}
+
+function isGroupEnabled(groupId) {
+  if (!groupId) return true;
+  const group = store && store.groups && store.groups[groupId];
+  if (!group || !group.config) return true;
+  return group.config.enabled !== false;
+}
+
+function getOrderedGroupEntries() {
+  return Object.entries(store.groups || {}).map(([groupId, group], idx) => {
+    const config = ensureGroupConfig(store, groupId, group.name || "");
+    return {
+      index: idx + 1,
+      groupId,
+      group,
+      config,
+      brandName: getGroupBrandName(store, groupId, group.name || groupId)
+    };
+  });
+}
+
+function resolveGroupBySelector(selector) {
+  const clean = String(selector || "").trim();
+  if (!clean) return null;
+  const entries = getOrderedGroupEntries();
+
+  // Match by #1 or 1
+  const numMatch = clean.match(/^#?(\d+)$/);
+  if (numMatch) {
+    const idx = Number(numMatch[1]);
+    return entries.find((e) => e.index === idx) || null;
+  }
+
+  // Exact groupId
+  const exact = entries.find((e) => e.groupId === clean);
+  if (exact) return exact;
+
+  // Partial name or brandName match
+  const lower = clean.toLowerCase();
+  return (
+    entries.find(
+      (e) =>
+        String(e.brandName || "").toLowerCase().includes(lower) ||
+        String((e.group && e.group.name) || "").toLowerCase().includes(lower)
+    ) || null
+  );
+}
+
+function normalizePhoneWithCountry(raw) {
+  const digits = cleanPhone(raw);
+  if (!digits) return "";
+  if (digits.length === 9 && DEFAULT_COUNTRY_CODE) {
+    return `${DEFAULT_COUNTRY_CODE}${digits}`;
+  }
+  return digits;
+}
+
+function maskSecret(secret) {
+  const s = String(secret || "").trim();
+  if (!s) return "No configurada";
+  if (s.length <= 8) return "****";
+  return `${s.slice(0, 4)}…${s.slice(-4)}`;
+}
+
+function recordAndNotifySale(escrow, paymentMethodLabel = "Bizum") {
+  if (!escrow) return;
+  const brandName = getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName || "Grupo");
+  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+  const eventInfo = escrow.eventInfo || (escrow.pdfCheck && escrow.pdfCheck.eventInfo) || {};
+
+  const sale = {
+    id: escrow.id,
+    groupId: escrow.sourceGroupId || "",
+    groupName: brandName,
+    buyer: formatParty(escrow.buyer),
+    seller: formatParty(escrow.seller),
+    quantity: escrow.quantity || 1,
+    basePriceEur: pricing.basePriceEur || 0,
+    feeEur: pricing.feeEur || 0,
+    totalEur: pricing.totalEur || 0,
+    paymentMethod: paymentMethodLabel,
+    eventName: eventInfo.eventName || "",
+    eventDate: eventInfo.eventDate || "",
+    completedAt: escrow.completedAt || Date.now()
+  };
+
+  const added = recordSaleLog(store, sale);
+  if (added) {
+    saveStore(store);
+    if (typeof telegramBridge !== "undefined" && telegramBridge && typeof telegramBridge.notifySale === "function") {
+      telegramBridge.notifySale(sale).catch((err) => {
+        console.error("[TELEGRAM] Error notificando venta:", err.message || err);
+      });
+    }
+  }
+}
+
+function formatSalesListText(filterQuery = "") {
+  const sales = getSalesLog(store, filterQuery);
+  if (sales.length === 0) {
+    return filterQuery
+      ? `ℹ️ No hay ventas registradas que coincidan con "${filterQuery}".`
+      : "ℹ️ Todavía no hay ventas registradas.";
+  }
+
+  let totalVolume = 0;
+  let totalFees = 0;
+  let totalTickets = 0;
+  const byGroup = new Map();
+
+  for (const s of sales) {
+    totalVolume += Number(s.totalEur) || 0;
+    totalFees += Number(s.feeEur) || 0;
+    totalTickets += Number(s.quantity) || 1;
+    const gName = s.groupName || "Grupo";
+    if (!byGroup.has(gName)) byGroup.set(gName, { count: 0, total: 0, fees: 0 });
+    const stat = byGroup.get(gName);
+    stat.count += 1;
+    stat.total += Number(s.totalEur) || 0;
+    stat.fees += Number(s.feeEur) || 0;
+  }
+
+  const lines = [
+    `💰 REGISTRO DE VENTAS${filterQuery ? ` (${filterQuery})` : ""}`,
+    `📊 Total: ${sales.length} venta(s) · ${totalTickets} entrada(s)`,
+    `💶 Volumen: ${totalVolume.toFixed(2)} € · Comisiones: ${totalFees.toFixed(2)} €`
+  ];
+
+  if (byGroup.size > 1) {
+    lines.push("", "🏷️ Por grupo:");
+    for (const [gName, st] of byGroup.entries()) {
+      lines.push(`• ${gName}: ${st.count} venta(s) · ${st.total.toFixed(2)} € (com: ${st.fees.toFixed(2)} €)`);
+    }
+  }
+
+  lines.push("", "🧾 Últimas ventas:");
+  const recent = sales.slice(-15).reverse();
+  for (const s of recent) {
+    const ev = s.eventName ? ` · ${s.eventName}` : "";
+    lines.push(
+      `• ${s.id} [${s.groupName}] (${s.paymentMethod}) — ${Number(s.totalEur || 0).toFixed(2)} € (com: ${Number(s.feeEur || 0).toFixed(2)} €)\n  🛒 ${s.buyer} → 🎟️ ${s.seller} · ${s.quantity} ent.${ev} · ${formatDate(s.completedAt)}`
+    );
+  }
+  return lines.join("\n");
+}
+
+function buildSuperAdminPanelHelp() {
+  const entries = getOrderedGroupEntries();
+  const groupSummary = entries.length === 0
+    ? "_(Ningún grupo registrado aún)_"
+    : entries
+        .map((e) => {
+          const st = e.config.enabled ? "🟢" : "🔴";
+          const adminsStr = e.config.admins.length > 0 ? e.config.admins.map((a) => `+${a}`).join(", ") : "Solo tú";
+          const payStr = e.config.paymentMethod === "redsys"
+            ? "Redsys"
+            : e.config.paymentMethod === "both"
+              ? "Bizum + Redsys"
+              : "Bizum";
+          return `*#${e.index}* ${st} *${e.brandName}*\n   👮 Admins: ${adminsStr} · 💳 Pago: ${payStr}`;
+        })
+        .join("\n");
+
+  return [
+    `🎛️ *PANEL SUPER ADMIN (Solo 694311723)*`,
+    ``,
+    `📋 *Grupos registrados:*`,
+    groupSummary,
+    ``,
+    `⚙️ *Comandos del panel:*`,
+    `• \`!panel grupos\` — Listar todos los grupos`,
+    `• \`!panel añadir <link_whatsapp>\` — Unir el bot a un grupo nuevo`,
+    `• \`!panel info <#>\` — Ver configuración completa del grupo`,
+    `• \`!panel activar <#>\` / \`!panel desactivar <#>\` — Encender o apagar bot en ese grupo`,
+    `• \`!panel nombre <#> <Nuevo Nombre>\` — Adaptar el nombre/marca del bot en ese grupo`,
+    `• \`!panel admin <#> <teléfono>\` — Dar poderes de admin SOLO en ese grupo`,
+    `• \`!panel quitaradmin <#> <teléfono>\` — Quitar admin de ese grupo`,
+    `• \`!panel bizum <#> <num1, num2>\` — Configurar números Bizum de ese grupo`,
+    `• \`!panel redsys <#> <FUC> <terminal> <claveBase64> [test|prod]\` — Configurar pasarela Redsys de ese grupo`,
+    `• \`!panel pago <#> <bizum|redsys|ambos>\` — Elegir método de pago del grupo`,
+    `• \`!panel comision <#> <porcentaje>\` — Cambiar % comisión (ej: \`10\`)`,
+    `• \`!panel ventas [grupo]\` — Ver historial y totales de ventas`
+  ].join("\n");
+}
+
+async function handleSuperAdminPanel(senderJid, rawArgs) {
+  const args = String(rawArgs || "").trim();
+  if (!args || args.toLowerCase() === "help" || args.toLowerCase() === "menu") {
+    await sendText(senderJid, buildSuperAdminPanelHelp());
+    return;
+  }
+
+  const tokens = args.split(/\s+/);
+  const sub = tokens[0].toLowerCase();
+  const rest = tokens.slice(1);
+
+  if (sub === "grupos" || sub === "list") {
+    await sendText(senderJid, buildSuperAdminPanelHelp());
+    return;
+  }
+
+  if (sub === "ventas" || sub === "sales") {
+    await sendText(senderJid, formatSalesListText(rest.join(" ")));
+    return;
+  }
+
+  if (sub === "añadir" || sub === "anadir" || sub === "unirse" || sub === "add" || sub === "join") {
+    const link = rest.join(" ").trim();
+    const codeMatch = link.match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/i);
+    const inviteCode = codeMatch ? codeMatch[1] : (!link.includes(" ") && link.length >= 15 ? link : "");
+    if (!inviteCode) {
+      await sendText(senderJid, "❗ Uso: `!panel añadir https://chat.whatsapp.com/XXXXXXX`");
+      return;
+    }
+    try {
+      const joinedGroupId = await sock.groupAcceptInvite(inviteCode);
+      let joinedName = "Nuevo Grupo";
+      try {
+        const meta = await sock.groupMetadata(joinedGroupId);
+        joinedName = meta.subject || joinedName;
+      } catch (_) {}
+
+      const g = ensureGroup(store, joinedGroupId, joinedName);
+      g.config.enabled = true;
+      g.config.brandName = joinedName;
+      saveStore(store);
+
+      const entry = getOrderedGroupEntries().find((e) => e.groupId === joinedGroupId);
+      const idxTag = entry ? `#${entry.index}` : joinedGroupId;
+      await sendText(
+        senderJid,
+        [
+          `✅ *Bot añadido y activado en el grupo ${idxTag}: ${joinedName}*`,
+          `🏷️ Nombre/marca adaptado automáticamente a: *${joinedName}*`,
+          ``,
+          `Ahora puedes configurarlo SOLO para este grupo:`,
+          `• \`!panel admin ${entry ? entry.index : 1} <teléfono>\``,
+          `• \`!panel bizum ${entry ? entry.index : 1} <600111222, 600333444>\``,
+          `• \`!panel redsys ${entry ? entry.index : 1} <FUC> <terminal> <claveBase64> [test|prod]\``,
+          `• \`!panel nombre ${entry ? entry.index : 1} <Marca>\``
+        ].join("\n")
+      );
+    } catch (err) {
+      await sendText(senderJid, `❌ No pude unirme al grupo: ${err.message || err}`);
+    }
+    return;
+  }
+
+  // Commands targeting a specific group: <#> ...
+  const targetEntry = resolveGroupBySelector(rest[0]);
+  if (!targetEntry) {
+    await sendText(
+      senderJid,
+      `❌ Grupo no encontrado ("${rest[0] || ""}"). Usa \`!panel\` para ver el número \`#\` de cada grupo.`
+    );
+    return;
+  }
+
+  const { index, groupId, config, brandName } = targetEntry;
+
+  if (sub === "info" || sub === "ver") {
+    const bizums = config.bizumNumbers.length > 0 ? config.bizumNumbers.join(", ") : `${BIZUM_NUMBERS.join(", ")} (por defecto)`;
+    const admins = config.admins.length > 0 ? config.admins.map((a) => `+${a}`).join(", ") : "Ninguno (solo 694311723)";
+    const redsysStatus = isRedsysConfigured(config.redsys)
+      ? `🟢 Configurado (FUC: ${config.redsys.merchantCode} · Term: ${config.redsys.terminal} · Clave: ${maskSecret(config.redsys.secretKey)} · Entorno: ${config.redsys.env})`
+      : "⚪ No configurado";
+
+    await sendText(
+      senderJid,
+      [
+        `🎛️ *CONFIGURACIÓN GRUPO #${index}*`,
+        `• *Nombre WhatsApp:* ${targetEntry.group.name || groupId}`,
+        `• *Marca del bot:* ${brandName}`,
+        `• *Estado:* ${config.enabled ? "🟢 Activo" : "🔴 Desactivado"}`,
+        `• *Admins locales:* ${admins}`,
+        `• *Método de pago:* ${config.paymentMethod}`,
+        `• *Comisión:* ${Math.round((config.commissionRate ?? 0.1) * 100)}%`,
+        `• *Bizums:* ${bizums}`,
+        `• *Redsys:* ${redsysStatus}`
+      ].join("\n")
+    );
+    return;
+  }
+
+  if (sub === "activar" || sub === "enable") {
+    config.enabled = true;
+    saveStore(store);
+    await sendText(senderJid, `🟢 Bot *activado* en *#${index} ${brandName}*.`);
+    return;
+  }
+
+  if (sub === "desactivar" || sub === "disable") {
+    config.enabled = false;
+    saveStore(store);
+    await sendText(senderJid, `🔴 Bot *desactivado* en *#${index} ${brandName}*.`);
+    return;
+  }
+
+  if (sub === "nombre" || sub === "marca" || sub === "brand") {
+    const newName = rest.slice(1).join(" ").trim();
+    if (!newName) {
+      await sendText(senderJid, `❗ Uso: \`!panel nombre ${index} Nuevo Nombre\``);
+      return;
+    }
+    config.brandName = newName;
+    saveStore(store);
+    await sendText(senderJid, `🏷️ Marca del grupo *#${index}* actualizada a: *${newName}*.\nTodo lo que hable y ejecute el bot en ese grupo usará ese nombre.`);
+    return;
+  }
+
+  if (sub === "admin" || sub === "addadmin") {
+    const rawPhones = rest.slice(1).join(" ").split(/[,\s]+/).filter(Boolean);
+    if (rawPhones.length === 0) {
+      await sendText(senderJid, `❗ Uso: \`!panel admin ${index} 612345678\` (puedes poner varios separados por coma)`);
+      return;
+    }
+    const added = [];
+    for (const p of rawPhones) {
+      const normalized = normalizePhoneWithCountry(p);
+      if (normalized.length < 9) continue;
+      if (!config.admins.some((existing) => phonesMatch(existing, normalized))) {
+        config.admins.push(normalized);
+        added.push(`+${normalized}`);
+      }
+    }
+    saveStore(store);
+    await sendText(
+      senderJid,
+      added.length > 0
+        ? `👮 Añadido(s) como admin *SOLO en #${index} ${brandName}*: ${added.join(", ")}.`
+        : `ℹ️ Esos números ya eran admin en *#${index} ${brandName}* o no eran válidos.`
+    );
+    return;
+  }
+
+  if (sub === "quitaradmin" || sub === "deladmin" || sub === "removeadmin") {
+    const rawPhone = rest.slice(1).join(" ").trim();
+    const normalized = normalizePhoneWithCountry(rawPhone);
+    if (!normalized) {
+      await sendText(senderJid, `❗ Uso: \`!panel quitaradmin ${index} 612345678\``);
+      return;
+    }
+    const before = config.admins.length;
+    config.admins = config.admins.filter((a) => !phonesMatch(a, normalized));
+    saveStore(store);
+    await sendText(
+      senderJid,
+      config.admins.length < before
+        ? `✅ Quitados permisos de admin a *+${normalized}* en *#${index} ${brandName}*.`
+        : `❌ *+${normalized}* no estaba en la lista de admins de *#${index} ${brandName}*.`
+    );
+    return;
+  }
+
+  if (sub === "bizum" || sub === "bizums") {
+    const rawList = rest.slice(1).join(" ").trim();
+    if (!rawList) {
+      await sendText(senderJid, `❗ Uso: \`!panel bizum ${index} 612 345 678, 699 888 777\``);
+      return;
+    }
+    const nums = rawList.split(",").map((s) => s.trim()).filter(Boolean);
+    config.bizumNumbers = nums;
+    if (config.paymentMethod !== "both") {
+      config.paymentMethod = "bizum";
+    }
+    saveStore(store);
+    await sendText(
+      senderJid,
+      `📱 Bizums configurados para *#${index} ${brandName}*:\n${nums.map((n) => `• *${n}*`).join("\n")}\n💳 Método actual: *${config.paymentMethod}*`
+    );
+    return;
+  }
+
+  if (sub === "redsys") {
+    const merchantCode = (rest[1] || "").trim();
+    const terminal = (rest[2] || "").trim();
+    const secretKey = (rest[3] || "").trim();
+    const envArg = (rest[4] || "prod").trim().toLowerCase();
+    const env = envArg === "test" || envArg === "pruebas" ? "test" : "prod";
+
+    if (!merchantCode || !terminal || !secretKey) {
+      await sendText(
+        senderJid,
+        `❗ Uso: \`!panel redsys ${index} <FUC_Comercio> <Terminal> <ClaveSHA256_Base64> [prod|test]\`\nEjemplo: \`!panel redsys ${index} 999008881 001 sq7HjrUOBfKmC576ILgskD5srU870gJ7 prod\``
+      );
+      return;
+    }
+
+    const keyBytes = Buffer.from(secretKey, "base64").length;
+    if (keyBytes !== 24) {
+      await sendText(
+        senderJid,
+        `❌ La clave secreta Redsys en Base64 debe decodificar a 24 bytes (recibidos ${keyBytes}). Verifica que copiaste la clave SHA-256 completa del panel de Redsys.`
+      );
+      return;
+    }
+
+    config.redsys = {
+      merchantCode,
+      terminal: terminal.padStart(3, "0"),
+      secretKey,
+      env
+    };
+    config.paymentMethod = "redsys";
+    saveStore(store);
+
+    await sendText(
+      senderJid,
+      [
+        `🏦 *Redsys configurado y activado en #${index} ${brandName}*`,
+        `• Comercio (FUC): *${merchantCode}*`,
+        `• Terminal: *${config.redsys.terminal}*`,
+        `• Clave: \`${maskSecret(secretKey)}\``,
+        `• Entorno: *${env === "test" ? "PRUEBAS (sis-t)" : "PRODUCCIÓN (sis)"}*`,
+        `• Webhook URL (automático): ${getPublicBaseUrl()}/redsys-webhook`,
+        `_(Si quieres aceptar también Bizum además de Redsys, pon \`!panel pago ${index} ambos\`)_`
+      ].join("\n")
+    );
+    return;
+  }
+
+  if (sub === "pago" || sub === "metodo" || sub === "payment") {
+    const modeRaw = (rest[1] || "").toLowerCase();
+    let mode = "";
+    if (modeRaw === "bizum") mode = "bizum";
+    else if (modeRaw === "redsys") mode = "redsys";
+    else if (modeRaw === "ambos" || modeRaw === "both") mode = "both";
+
+    if (!mode) {
+      await sendText(senderJid, `❗ Uso: \`!panel pago ${index} bizum\`, \`!panel pago ${index} redsys\` o \`!panel pago ${index} ambos\``);
+      return;
+    }
+    if ((mode === "redsys" || mode === "both") && !isRedsysConfigured(config.redsys)) {
+      await sendText(senderJid, `⚠️ Primero configura la API de Redsys para *#${index} ${brandName}* con \`!panel redsys ${index} <FUC> <terminal> <claveBase64>\`.`);
+      return;
+    }
+    config.paymentMethod = mode;
+    saveStore(store);
+    await sendText(senderJid, `💳 Método de pago en *#${index} ${brandName}* cambiado a: *${mode}*.`);
+    return;
+  }
+
+  if (sub === "comision" || sub === "fee") {
+    const pct = Number(String(rest[1] || "").replace("%", "").replace(",", "."));
+    if (!Number.isFinite(pct) || pct < 0 || pct > 50) {
+      await sendText(senderJid, `❗ Uso: \`!panel comision ${index} 10\` (número entre 0 y 50)`);
+      return;
+    }
+    config.commissionRate = Math.round(pct * 100) / 10000;
+    saveStore(store);
+    await sendText(senderJid, `💶 Comisión de *#${index} ${brandName}* actualizada al *${pct}%*.`);
+    return;
+  }
+
+  await sendText(senderJid, `❓ Subcomando desconocido: \`${sub}\`. Escribe \`!panel\` para ver las opciones.`);
 }
 
 function getCandidatePrivateJids(partyOrPhone) {
@@ -810,21 +1441,25 @@ function buildSuspiciousText(groupId, groupName) {
 }
 
 async function sendAdminBanAlert({ groupId, groupName, target, reasonText }) {
-  try {
-    await sendPrivateText(
-      ESCROW_ADMIN_PHONE,
-      `🚨 *ALERTA DE EXPULSIÓN — ${groupName}*\n👤 *${formatParty(target)}*\n📌 ${reasonText}`
-    );
-    const pollMsg = await sendPrivatePoll(
-      ESCROW_ADMIN_PHONE,
-      `¿Expulsar y banear a ${formatParty(target)}?`,
-      ["🔨 Expulsar del grupo y banear", "ℹ️ Ignorar"]
-    );
-    if (pollMsg && pollMsg.key && pollMsg.key.id) {
-      banPolls.set(pollMsg.key.id, { groupId, groupName, target });
+  const brandName = getGroupBrandName(store, groupId, groupName);
+  const adminPhones = getNotificationAdminsForGroup(groupId);
+  for (const adminPhone of adminPhones) {
+    try {
+      await sendPrivateText(
+        adminPhone,
+        `🚨 *ALERTA DE EXPULSIÓN — ${brandName}*\n👤 *${formatParty(target)}*\n📌 ${reasonText}`
+      );
+      const pollMsg = await sendPrivatePoll(
+        adminPhone,
+        `¿Expulsar y banear a ${formatParty(target)} de ${brandName}?`,
+        ["🔨 Expulsar del grupo y banear", "ℹ️ Ignorar"]
+      );
+      if (pollMsg && pollMsg.key && pollMsg.key.id) {
+        banPolls.set(pollMsg.key.id, { groupId, groupName: brandName, target, adminPhone });
+      }
+    } catch (err) {
+      console.error(`Error enviando alerta de expulsión a ${adminPhone}:`, err.message || err);
     }
-  } catch (err) {
-    console.error("Error enviando alerta de expulsión:", err.message || err);
   }
 }
 
@@ -869,42 +1504,55 @@ async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, pr
     }
   }
 
+  const brandName = getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName);
   const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
   const qty = escrow.quantity || 1;
   const qtyLabel = qty === 1 ? "1 entrada" : `${qty} entradas`;
   const pdfLine = escrow.pdfCheck ? `\n${formatPdfCheckShort(escrow.pdfCheck)}` : "";
   const priceLine = pricing.totalEur > 0
-    ? `\n💵 Total Bizum: *${pricing.totalEur.toFixed(2)} €* (Concepto: *${escrow.id}*)\n📤 Vendedor: *${pricing.basePriceEur.toFixed(2)} €* · Tu 10%: *${pricing.feeEur.toFixed(2)} €*`
+    ? `\n💵 Total Bizum: *${pricing.totalEur.toFixed(2)} €* (Concepto: *${escrow.id}*)\n📤 Vendedor: *${pricing.basePriceEur.toFixed(2)} €* · Comisión: *${pricing.feeEur.toFixed(2)} €*`
     : `\n📝 Concepto: *${escrow.id}*`;
 
-  const summary = `💳 *CONFIRMAR BIZUM — ${escrow.id}* (${qtyLabel})\n🛒 ${formatParty(escrow.buyer)} → 🎟️ ${formatParty(escrow.seller)}${priceLine}${pdfLine}`;
+  const summary = `💳 *CONFIRMAR BIZUM — ${escrow.id}* (${brandName} · ${qtyLabel})\n🛒 ${formatParty(escrow.buyer)} → 🎟️ ${formatParty(escrow.seller)}${priceLine}${pdfLine}`;
+  const adminPhones = getNotificationAdminsForGroup(escrow.sourceGroupId);
 
   try {
-    if (proofBuffer) {
-      await sendPrivateContent(ESCROW_ADMIN_PHONE, { image: proofBuffer, mimetype: proofMime, caption: summary });
-    } else {
-      await sendPrivateText(ESCROW_ADMIN_PHONE, summary);
-    }
-
     const pollTitle = pricing.totalEur > 0
       ? `¿Confirmar Bizum ${escrow.id} (${pricing.totalEur.toFixed(2)} €)?`
       : `¿Confirmar Bizum ${escrow.id}?`;
 
-    const pollMsg = await sendPrivatePoll(
-      ESCROW_ADMIN_PHONE,
-      pollTitle,
-      ["✅ SÍ, confirmar y entregar entrada", "❌ NO, rechazar pago"]
-    );
+    const pollIds = [];
+    for (const adminPhone of adminPhones) {
+      try {
+        if (proofBuffer) {
+          await sendPrivateContent(adminPhone, { image: proofBuffer, mimetype: proofMime, caption: summary });
+        } else {
+          await sendPrivateText(adminPhone, summary);
+        }
+
+        const pollMsg = await sendPrivatePoll(
+          adminPhone,
+          pollTitle,
+          ["✅ SÍ, confirmar y entregar entrada", "❌ NO, rechazar pago"]
+        );
+        if (pollMsg && pollMsg.key && pollMsg.key.id) {
+          pollIds.push(pollMsg.key.id);
+        }
+      } catch (innerErr) {
+        console.error(`Error notificando confirmación al admin ${adminPhone}:`, innerErr.message || innerErr);
+      }
+    }
 
     escrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
     escrow.buyerPollMsgId = null;
-    escrow.adminPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
+    escrow.adminPollMsgId = pollIds[0] || null;
+    escrow.adminPollMsgIds = pollIds;
     saveStore(store);
 
     if (buyerJid) {
       await sendText(
         buyerJid,
-        `⏳ *Captura enviada (${escrow.id}).* En cuanto el administrador confirme el Bizum, te mando ${qty === 1 ? "el PDF" : `los ${qty} PDFs`} aquí.`
+        `⏳ *Captura enviada (${escrow.id}).* En cuanto el administrador de *${brandName}* confirme el Bizum, te mando ${qty === 1 ? "el PDF" : `los ${qty} PDFs`} aquí.`
       );
     }
     return true;
@@ -983,23 +1631,42 @@ async function sendBuyerBizumInstructions(escrow, pdfCheck = null) {
   const eventInfo = escrow.eventInfo || (pdfCheck && pdfCheck.eventInfo) || null;
   const eventBlock = formatEventDetailsBlock(eventInfo);
 
+  const groupCfg = escrow.sourceGroupId ? ensureGroupConfig(store, escrow.sourceGroupId, escrow.sourceGroupName) : null;
+  const brandName = getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName);
+  const feePct = Math.round(((groupCfg && typeof groupCfg.commissionRate === "number" ? groupCfg.commissionRate : 0.1) * 100));
+  const payMethod = (groupCfg && groupCfg.paymentMethod) || "bizum";
+  const hasRedsys = Boolean(groupCfg && isRedsysConfigured(groupCfg.redsys));
+  const useRedsys = hasRedsys && (payMethod === "redsys" || payMethod === "both");
+  const useBizum = !useRedsys || payMethod === "both";
+  const groupBizums = groupCfg && Array.isArray(groupCfg.bizumNumbers) && groupCfg.bizumNumbers.length > 0
+    ? groupCfg.bizumNumbers
+    : BIZUM_NUMBERS;
+
   const headerLine =
     pdfCheck && pdfCheck.verdict === "SOSPECHOSO"
-      ? `⚠️ *El vendedor ya mandó ${neededQty > 1 ? `las ${neededQty} entradas` : "la entrada"} con alertas (${escrow.id})*`
-      : `✅ *¡El vendedor ya mandó ${neededQty > 1 ? `las ${neededQty} entradas verificadas` : "la entrada verificada"}! (${escrow.id})*`;
+      ? `⚠️ *${brandName} — El vendedor ya mandó ${neededQty > 1 ? `las ${neededQty} entradas` : "la entrada"} con alertas (${escrow.id})*`
+      : `✅ *${brandName} — ¡El vendedor ya mandó ${neededQty > 1 ? `las ${neededQty} entradas verificadas` : "la entrada verificada"}! (${escrow.id})*`;
 
-  const bizumList = BIZUM_NUMBERS.map((n) => `• *${n}*`).join("\n");
   const totalLine = pricing.totalEur > 0
-    ? `💳 Total Bizum: *${pricing.totalEur.toFixed(2)} €* (${pricing.basePriceEur.toFixed(2)} € + 10% gestión)`
-    : "💳 Realiza el Bizum del importe acordado (+10% gestión)";
+    ? `💳 Total a pagar: *${pricing.totalEur.toFixed(2)} €* (${pricing.basePriceEur.toFixed(2)} € + ${feePct}% gestión)`
+    : `💳 Realiza el pago del importe acordado (+${feePct}% gestión)`;
+
+  const paymentLines = [];
+  if (useRedsys) {
+    const redsysLink = `${getPublicBaseUrl()}/redsys-pay/${encodeURIComponent(escrow.id)}`;
+    paymentLines.push(`🏦 *Pago instantáneo con tarjeta (Redsys):*\n👉 ${redsysLink}\n_(Entrega automática del PDF en cuanto pagues)_`);
+  }
+  if (useBizum) {
+    const bizumList = groupBizums.map((n) => `• *${n}*`).join("\n");
+    paymentLines.push(`📱 *Haz Bizum a uno de estos números:*\n${bizumList}\n📝 Concepto obligatorio: *${escrow.id}*`);
+  }
 
   const captionLines = [
     headerLine,
     eventBlock || null,
     pdfCheck && pdfCheck.verdict === "SOSPECHOSO" ? formatPdfCheckShort(pdfCheck) : null,
     totalLine,
-    `📱 Haz Bizum a uno de estos números:\n${bizumList}`,
-    `📝 Concepto obligatorio: *${escrow.id}*`
+    ...paymentLines
   ].filter(Boolean).join("\n");
 
   if (fs.existsSync(BANNER_PAGO_PATH)) {
@@ -1012,13 +1679,15 @@ async function sendBuyerBizumInstructions(escrow, pdfCheck = null) {
     await sendPrivateText(escrow.buyer, captionLines);
   }
 
-  const pollMsg = await sendPrivatePoll(
-    escrow.buyer,
-    `💳 ${escrow.id} — Cuando hagas el Bizum, pulsa abajo:`,
-    ["💳 Ya he pagado", "❌ Cancelar compra"]
-  );
-  escrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
-  saveStore(store);
+  if (useBizum) {
+    const pollMsg = await sendPrivatePoll(
+      escrow.buyer,
+      `💳 ${escrow.id} — Cuando hagas el Bizum, pulsa abajo:`,
+      ["💳 Ya he pagado", "❌ Cancelar compra"]
+    );
+    escrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
+    saveStore(store);
+  }
 }
 
 async function cancelEscrowByParty(escrow, actorIdentity, actorJid) {
@@ -1066,6 +1735,7 @@ async function completeEscrowByStripe(escrow, session) {
   escrow.adminPollMsgId = null;
   recordCompletedTrade(store, escrow);
   saveStore(store);
+  recordAndNotifySale(escrow, "Stripe");
 
   const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
   const qty = escrow.quantity || tickets.length || 1;
@@ -1111,6 +1781,75 @@ async function completeEscrowByStripe(escrow, session) {
   return true;
 }
 
+async function completeEscrowByRedsys(escrow, verification = {}) {
+  if (!escrow) return false;
+  if (escrow.status === ESCROW_STATUS.COMPLETED) return true;
+  if (escrow.status === ESCROW_STATUS.CANCELLED) return false;
+
+  const tickets = loadTicketBuffers(escrow);
+  if (tickets.length === 0) {
+    console.error(`[REDSYS] Falta el PDF para entregar en ${escrow.id}`);
+    return false;
+  }
+
+  const brandName = getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName);
+  escrow.status = ESCROW_STATUS.COMPLETED;
+  escrow.completedAt = Date.now();
+  escrow.paidViaRedsys = true;
+  escrow.redsysAuthCode = (verification && verification.params && (verification.params.Ds_AuthorisationCode || verification.params.DS_AUTHORISATIONCODE)) || null;
+  escrow.buyerPollMsgId = null;
+  escrow.adminPollMsgId = null;
+  recordCompletedTrade(store, escrow);
+  saveStore(store);
+  recordAndNotifySale(escrow, "Redsys");
+
+  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+  const qty = escrow.quantity || tickets.length || 1;
+
+  try {
+    for (let i = 0; i < tickets.length; i++) {
+      const t = tickets[i];
+      const caption =
+        tickets.length === 1
+          ? `🎟️ *¡Pago Redsys confirmado (${escrow.id} · ${brandName})!*\nAquí tienes tu entrada en PDF. ¡Disfruta!`
+          : `🎟️ *Entrada ${i + 1}/${tickets.length} (${escrow.id} · ${brandName})* — ¡Pago confirmado!`;
+      await sendPrivateContent(escrow.buyer, {
+        document: t.buffer,
+        mimetype: t.mimetype,
+        fileName: t.filename,
+        caption
+      });
+    }
+  } catch (error) {
+    console.error(`[REDSYS] Error enviando PDF al comprador (${escrow.id}):`, error.message || error);
+  }
+
+  try {
+    await sendPrivateText(
+      escrow.seller,
+      `✅ *Compra ${escrow.id} pagada por Redsys* (${brandName} · ${qty} ${qty === 1 ? "entrada" : "entradas"}).\nEl comprador ya pagó y recibió el PDF. El admin te enviará tus *${pricing.basePriceEur.toFixed(2)} €* en breve.`
+    );
+  } catch (_) {}
+
+  const adminPhones = getNotificationAdminsForGroup(escrow.sourceGroupId);
+  for (const adminPhone of adminPhones) {
+    try {
+      await sendPrivateText(
+        adminPhone,
+        [
+          `🏦 *PAGO REDSYS RECIBIDO (${escrow.id} · ${brandName})* (${qty} ${qty === 1 ? "entrada" : "entradas"})`,
+          `✅ PDF entregado automáticamente a *${formatParty(escrow.buyer)}*`,
+          `💵 Cobrado: *${pricing.totalEur.toFixed(2)} €* (Comisión: *${pricing.feeEur.toFixed(2)} €*)`,
+          `📤 Enviar al vendedor (*${formatParty(escrow.seller)}*): *${pricing.basePriceEur.toFixed(2)} €*`
+        ].join("\n")
+      );
+    } catch (_) {}
+  }
+
+  console.log(`[REDSYS OK] ${escrow.id} (${brandName}) pagada (${pricing.totalEur.toFixed(2)} €) y ${tickets.length} PDF(s) entregados.`);
+  return true;
+}
+
 // Background Stripe verification every 15s (works even if buyer closes browser before /pago-ok)
 setInterval(async () => {
   if (!sock || botStatus !== "ready" || !getStripeKey()) return;
@@ -1141,6 +1880,7 @@ async function confirmEscrowPayment(escrow, adminJid = "") {
   escrow.adminPollMsgId = null;
   recordCompletedTrade(store, escrow);
   saveStore(store);
+  recordAndNotifySale(escrow, "Bizum");
 
   try {
     for (let i = 0; i < tickets.length; i++) {
@@ -1321,9 +2061,13 @@ async function launchEscrowPurchase({
   buyerPrivateJid = ""
 }) {
   const sellerJid = getPrivateJid(seller);
-  const pricing = calculateCommission(basePriceEur, 0.1);
+  const groupCfg = groupId ? ensureGroupConfig(store, groupId, groupName) : null;
+  const brandName = getGroupBrandName(store, groupId, groupName);
+  const feeRate = groupCfg && typeof groupCfg.commissionRate === "number" ? groupCfg.commissionRate : 0.1;
+  const feePct = Math.round(feeRate * 100);
+  const pricing = calculateCommission(basePriceEur, feeRate);
   const qtyLabel = quantity === 1 ? "1 entrada" : `${quantity} entradas`;
-  console.log(`[COMPRA] comprador=${buyer.key} vendedor=${seller.key} (${sellerJid}) qty=${quantity} precio=${pricing.basePriceEur}€ total=${pricing.totalEur}€`);
+  console.log(`[COMPRA] grupo="${brandName}" comprador=${buyer.key} vendedor=${seller.key} (${sellerJid}) qty=${quantity} precio=${pricing.basePriceEur}€ total=${pricing.totalEur}€`);
 
   const replyBuyer = async (text) => {
     if (buyerPrivateJid) {
@@ -1342,17 +2086,18 @@ async function launchEscrowPurchase({
 
   const escrow = createEscrow(store, {
     sourceGroupId: groupId,
-    sourceGroupName: groupName,
+    sourceGroupName: brandName,
     buyer,
     seller,
     pricing,
     quantity
   });
+  escrow.brandName = brandName;
   saveStore(store);
 
   const sellerPrompt = quantity === 1
-    ? `🎟️ *Compra Segura ${escrow.id}* (*1 entrada · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF). _(O escribe \`!cancelar\`)_`
-    : `🎟️ *Compra Segura ${escrow.id}* (*${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere *${qtyLabel}*.\n📄 Adjunta aquí los *${quantity} PDFs originales* uno a uno. _(O escribe \`!cancelar\`)_`;
+    ? `🎟️ *${brandName} — Compra Segura ${escrow.id}* (*1 entrada · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere tu entrada.\n📄 Adjunta aquí la entrada en *PDF original* (obligatorio PDF). _(O escribe \`!cancelar\`)_`
+    : `🎟️ *${brandName} — Compra Segura ${escrow.id}* (*${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €*)\n*${formatParty(escrow.buyer)}* quiere *${qtyLabel}*.\n📄 Adjunta aquí los *${quantity} PDFs originales* uno a uno. _(O escribe \`!cancelar\`)_`;
 
   let sellerNotifiedPrivately = false;
   try {
@@ -1364,12 +2109,12 @@ async function launchEscrowPurchase({
 
   const priceBreakdown =
     unitPriceEur !== null && quantity > 1
-      ? `*${quantity} × ${unitPriceEur.toFixed(2)} € = ${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*)`
-      : `*${pricing.basePriceEur.toFixed(2)} €* (+10% gestión = *${pricing.totalEur.toFixed(2)} €*)`;
+      ? `*${quantity} × ${unitPriceEur.toFixed(2)} € = ${pricing.basePriceEur.toFixed(2)} €* (+${feePct}% gestión = *${pricing.totalEur.toFixed(2)} €*)`
+      : `*${pricing.basePriceEur.toFixed(2)} €* (+${feePct}% gestión = *${pricing.totalEur.toFixed(2)} €*)`;
 
   if (sellerNotifiedPrivately) {
     await replyBuyer(
-      `🛡️ *${escrow.id} iniciada* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: ${priceBreakdown}.\n📩 Ya le pedí ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`} al vendedor. Te mandaré los datos del Bizum aquí cuando pasen la verificación.`
+      `🛡️ *${brandName} — ${escrow.id} iniciada* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: ${priceBreakdown}.\n📩 Ya le pedí ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`} al vendedor. Te mandaré los datos de pago aquí cuando pasen la verificación.`
     );
   } else {
     const botPhone = getBotPhoneDigits();
@@ -1380,7 +2125,7 @@ async function launchEscrowPurchase({
     await sock.sendMessage(
       groupId,
       {
-        text: `🛡️ *Compra Segura ${escrow.id} abierta* (${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €)\n${mentionTag}, ábreme privado y mándame ${quantity === 1 ? "el *PDF original*" : `los *${quantity} PDFs originales*`}.${waLink}`,
+        text: `🛡️ *${brandName} — Compra Segura ${escrow.id} abierta* (${qtyLabel} · ${pricing.basePriceEur.toFixed(2)} €)\n${mentionTag}, ábreme privado y mándame ${quantity === 1 ? "el *PDF original*" : `los *${quantity} PDFs originales*`}.${waLink}`,
         mentions: sellerMentionJid ? [sellerMentionJid] : []
       },
       rawGroupMsg ? { quoted: rawGroupMsg } : undefined
@@ -1389,7 +2134,7 @@ async function launchEscrowPurchase({
     if (buyerPrivateJid) {
       await sendText(
         buyerPrivateJid,
-        `🛡️ *${escrow.id} abierta* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: ${priceBreakdown}.\n📩 He avisado al vendedor en el grupo para que me envíe ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`}.`
+        `🛡️ *${brandName} — ${escrow.id} abierta* (${qtyLabel}) con *${formatParty(escrow.seller)}*.\n💶 Precio: ${priceBreakdown}.\n📩 He avisado al vendedor en el grupo para que me envíe ${quantity === 1 ? "el *PDF*" : `los *${quantity} PDFs*`}.`
       );
     }
   }
@@ -1508,11 +2253,29 @@ async function handlePrivateMessage(rawMsg) {
     return;
   }
 
-  // 1) Owner-only private commands (694311723): !list, !confirm, !ig, !pendientes, SI/NO
-  if (isEscrowAdmin(sender) && body) {
+  // 1a) Super-Admin ONLY Multi-Group Panel (694311723): !panel ...
+  if (first === "!panel") {
+    if (!isSuperAdmin(sender)) {
+      await sendText(senderJid, "🔒 Solo el propietario principal (694311723) puede usar `!panel`.");
+      return;
+    }
+    const panelArgs = body.slice(tokens[0].length).trim();
+    await handleSuperAdminPanel(senderJid, panelArgs);
+    return;
+  }
+
+  // 1) Super-Admin OR Group-Admin private commands: !list, !confirm, !id, !ig, !pendientes, SI/NO
+  //    (Group admins ONLY see and manage escrows from their assigned group(s)!)
+  const managedGroupIds = getManagedGroupIdsForIdentity(sender);
+  const hasAnyAdminPower = isSuperAdmin(sender) || managedGroupIds.length > 0;
+  const canManageEscrow = (escrow) =>
+    isSuperAdmin(sender) || Boolean(escrow && escrow.sourceGroupId && managedGroupIds.includes(escrow.sourceGroupId));
+
+  if (hasAnyAdminPower && body) {
     // !list -> list all pending Bizum confirmations + buyers still pending to pay/send screenshot
     if (first === "!list" || first === "!pendientes" || first === "pendientes") {
       const allOpen = Object.values(store.escrows || {}).filter((e) =>
+        canManageEscrow(e) &&
         [
           ESCROW_STATUS.WAITING_ADMIN_CONFIRM,
           ESCROW_STATUS.WAITING_PROOF,
@@ -1537,7 +2300,8 @@ async function handlePrivateMessage(rawMsg) {
         for (const e of toConfirm) {
           const total = e.pricing ? `${e.pricing.totalEur.toFixed(2)} €` : "-";
           const sellerAmt = e.pricing ? `${e.pricing.basePriceEur.toFixed(2)} €` : "-";
-          lines.push(`• *${e.id}* | 🛒 ${formatParty(e.buyer)} → 🎟️ ${formatParty(e.seller)}\n  💵 Bizum: *${total}* (vendedor: ${sellerAmt})`);
+          const gLabel = getGroupBrandName(store, e.sourceGroupId, e.sourceGroupName);
+          lines.push(`• *${e.id}* [${gLabel}] | 🛒 ${formatParty(e.buyer)} → 🎟️ ${formatParty(e.seller)}\n  💵 Bizum: *${total}* (vendedor: ${sellerAmt})`);
         }
       }
 
@@ -1546,7 +2310,8 @@ async function handlePrivateMessage(rawMsg) {
         for (const e of toPay) {
           const total = e.pricing ? `${e.pricing.totalEur.toFixed(2)} €` : "-";
           const sub = e.status === ESCROW_STATUS.WAITING_PROOF ? "falta captura" : "sin pagar";
-          lines.push(`• *${e.id}* (${sub}) | 🛒 ${formatParty(e.buyer)} → 🎟️ ${formatParty(e.seller)}\n  💵 Debe enviar: *${total}*`);
+          const gLabel = getGroupBrandName(store, e.sourceGroupId, e.sourceGroupName);
+          lines.push(`• *${e.id}* [${gLabel}] (${sub}) | 🛒 ${formatParty(e.buyer)} → 🎟️ ${formatParty(e.seller)}\n  💵 Debe enviar: *${total}*`);
         }
       }
 
@@ -1566,6 +2331,7 @@ async function handlePrivateMessage(rawMsg) {
 
       const openEscrows = Object.values(store.escrows || {})
         .filter((e) =>
+          canManageEscrow(e) &&
           [
             ESCROW_STATUS.WAITING_ADMIN_CONFIRM,
             ESCROW_STATUS.WAITING_PROOF,
@@ -1593,7 +2359,7 @@ async function handlePrivateMessage(rawMsg) {
       }
 
       if (!targetEscrow) {
-        await sendText(senderJid, `❌ No encuentro ninguna compra pendiente para *${query}*. Usa \`!list\` para verlas.`);
+        await sendText(senderJid, `❌ No encuentro ninguna compra pendiente para *${query}* en tu(s) grupo(s). Usa \`!list\` para verlas.`);
         return;
       }
 
@@ -1611,8 +2377,8 @@ async function handlePrivateMessage(rawMsg) {
         return;
       }
       const escrow = getEscrowById(store, code);
-      if (!escrow) {
-        await sendText(senderJid, `❌ No existe ninguna compra con código *${code}*.`);
+      if (!escrow || !canManageEscrow(escrow)) {
+        await sendText(senderJid, `❌ No existe ninguna compra accesible con código *${code}*.`);
         return;
       }
       await sendEscrowFullReport(senderJid, escrow);
@@ -1642,8 +2408,11 @@ async function handlePrivateMessage(rawMsg) {
 
     if (isApprove || isReject) {
       let targetEscrow = maybeId ? getEscrowById(store, maybeId) : null;
+      if (targetEscrow && !canManageEscrow(targetEscrow)) {
+        targetEscrow = null;
+      }
       if (!targetEscrow) {
-        const pending = getPendingAdminConfirmEscrows(store);
+        const pending = getPendingAdminConfirmEscrows(store).filter(canManageEscrow);
         if (pending.length === 1) targetEscrow = pending[0];
         else if (pending.length > 1) {
           const list = pending.map((e) => `• *${e.id}*`).join(", ");
@@ -1929,6 +2698,15 @@ async function handlePrivateMessage(rawMsg) {
     return;
   }
 
+  // Expired event date check -> tell seller the ticket is already expired
+  if (pdfCheck.eventInfo && pdfCheck.eventInfo.isExpired) {
+    await sendText(
+      senderJid,
+      `❌ *Esta entrada está vencida.*\n📅 La fecha del evento detectada en el PDF (*${pdfCheck.eventInfo.eventDate}*) es anterior al día de hoy.\nEnvía una entrada vigente o escribe \`!cancelar\`.`
+    );
+    return;
+  }
+
   // Duplicate ticket check (3-layer fingerprint: file + text/locator + QR/images)
   const pdfFingerprint = computePdfFingerprint(pdfBuffer);
   const duplicate = findDuplicateTicket(store, pdfFingerprint);
@@ -2020,7 +2798,7 @@ async function handleGroupMessage(rawMsg) {
     return;
   }
 
-  const groupName = meta.subject || "Masa Universitaria";
+  const groupName = meta.subject || "Compra Segura";
   if (!isAllowedGroupName(groupName)) return;
 
   const body = getMessageText(rawMsg);
@@ -2050,6 +2828,10 @@ async function handleGroupMessage(rawMsg) {
   });
 
   const groupObjBefore = ensureGroup(store, groupId, groupName);
+  const brandName = getGroupBrandName(store, groupId, groupName);
+
+  // If this group is disabled in !panel, ignore everyone except Super Admin (694311723)
+  if (!isGroupEnabled(groupId) && !isSuperAdmin(sender)) return;
   const existedBefore = Boolean(
     groupObjBefore.members[sender.key] ||
     (sender.lid && groupObjBefore.lidToKey && groupObjBefore.lidToKey[sender.lid]) ||
@@ -2165,7 +2947,7 @@ async function handleGroupMessage(rawMsg) {
       rawMsg,
       sender,
       [
-        `🎟️ *${groupName}* — Comandos:`,
+        `🎟️ *${brandName}* — Comandos:`,
         `• *!compra @vendedor* — Compra segura guiada por privado`,
         `• *!compra @vendedor <precio> [cantidad]* — Compra segura directa`,
         `• *!yo* — Ver cuántas compras y ventas completadas llevas`,
@@ -2204,10 +2986,10 @@ async function handleGroupMessage(rawMsg) {
     return;
   }
 
-  // 0b. !verify @todos (only from owner 694311723)
+  // 0b. !verify @todos (Super Admin or local admin of THIS group only)
   if (command === "!verify") {
-    if (!isEscrowAdmin(sender)) {
-      await replyPrivately(rawMsg, sender, "🔒 Solo el propietario puede usar `!verify`.");
+    if (!isGroupOwnerOrAdmin(groupId, sender)) {
+      await replyPrivately(rawMsg, sender, "🔒 Solo los administradores de este grupo pueden usar `!verify`.");
       return;
     }
 
@@ -2264,10 +3046,10 @@ async function handleGroupMessage(rawMsg) {
     return;
   }
 
-  // 0c. !ig <número o @user> (only from owner 694311723, replies privately)
+  // 0c. !ig <número o @user> (Super Admin or local admin of THIS group only)
   if (command === "!ig") {
-    if (!isEscrowAdmin(sender)) {
-      await replyPrivately(rawMsg, sender, "🔒 Solo el propietario puede usar `!ig`.");
+    if (!isGroupOwnerOrAdmin(groupId, sender)) {
+      await replyPrivately(rawMsg, sender, "🔒 Solo los administradores de este grupo pueden usar `!ig`.");
       return;
     }
 
@@ -2289,10 +3071,10 @@ async function handleGroupMessage(rawMsg) {
     return;
   }
 
-  // 0d. !id <código> (only from owner 694311723, replies privately with summary + PDF + Bizum)
+  // 0d. !id <código> (Super Admin or local admin of THIS group only)
   if (command === "!id") {
-    if (!isEscrowAdmin(sender)) {
-      await replyPrivately(rawMsg, sender, "🔒 Solo el propietario puede usar `!id`.");
+    if (!isGroupOwnerOrAdmin(groupId, sender)) {
+      await replyPrivately(rawMsg, sender, "🔒 Solo los administradores de este grupo pueden usar `!id`.");
       return;
     }
     if (!args) {
@@ -2350,13 +3132,13 @@ async function handleGroupMessage(rawMsg) {
       const sentJid = await replyPrivately(
         rawMsg,
         enrichedBuyer,
-        `🎟️ *Compra Segura con ${formatParty(seller)}*\n¿Cuántas entradas le vas a comprar a *${formatParty(seller)}*?\n_(Responde aquí con un número, ej: \`1\` o \`2\`, o escribe \`!cancelar\`)_`
+        `🎟️ *${brandName} — Compra Segura con ${formatParty(seller)}*\n¿Cuántas entradas le vas a comprar a *${formatParty(seller)}*?\n_(Responde aquí con un número, ej: \`1\` o \`2\`, o escribe \`!cancelar\`)_`
       );
 
       setCompraWizard({
         step: "ASK_QUANTITY",
         groupId,
-        groupName,
+        groupName: brandName,
         buyer: enrichedBuyer,
         buyerChatJid: sentJid || "",
         seller,
@@ -2446,7 +3228,7 @@ async function handleGroupMessage(rawMsg) {
 
   // 4. !fiable (Admin)
   if (command === "!fiable") {
-    if (!isSenderAdminInMeta(meta, sender)) {
+    if (!isSenderAdminInMeta(meta, sender) && !isGroupOwnerOrAdmin(groupId, sender)) {
       await replyPrivately(rawMsg, sender, "🔒 Solo admins.");
       return;
     }
@@ -2482,7 +3264,7 @@ async function handleGroupMessage(rawMsg) {
 
   // 5. !limpiar (Admin)
   if (command === "!limpiar") {
-    if (!isSenderAdminInMeta(meta, sender)) {
+    if (!isSenderAdminInMeta(meta, sender) && !isGroupOwnerOrAdmin(groupId, sender)) {
       await replyPrivately(rawMsg, sender, "🔒 Solo admins.");
       return;
     }
@@ -3005,6 +3787,128 @@ const telegramBridge = createTelegramBridge({
       }
       lines.push("", "💡 Usa /confirm <CS-X o teléfono> para confirmar manualmente.");
       return lines.join("\n");
+    },
+
+    listSales(filterQuery = "") {
+      return formatSalesListText(filterQuery);
+    },
+
+    exportFullBackupJson() {
+      const ticketsDir = path.join(DATA_DIR, "escrow_tickets");
+      const escrowTickets = {};
+      let totalTicketBytes = 0;
+      const MAX_TICKET_BYTES = 28 * 1024 * 1024; // stay safely under Telegram 50MB limit
+
+      if (fs.existsSync(ticketsDir)) {
+        try {
+          const files = fs.readdirSync(ticketsDir);
+          for (const fname of files) {
+            const fullPath = path.join(ticketsDir, fname);
+            const stat = fs.statSync(fullPath);
+            if (!stat.isFile()) continue;
+            if (totalTicketBytes + stat.size > MAX_TICKET_BYTES) continue;
+            escrowTickets[fname] = fs.readFileSync(fullPath).toString("base64");
+            totalTicketBytes += stat.size;
+          }
+        } catch (err) {
+          console.error("[BACKUP] Error leyendo escrow_tickets:", err.message || err);
+        }
+      }
+
+      const now = new Date();
+      const pad2 = (n) => String(n).padStart(2, "0");
+      const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}_${pad2(now.getHours())}-${pad2(now.getMinutes())}`;
+      const filename = `bot-logs-backup-${stamp}.json`;
+
+      const payload = {
+        version: 1,
+        exportedAt: now.toISOString(),
+        botName: BOT_NAME,
+        store,
+        escrowTickets
+      };
+
+      const buffer = Buffer.from(JSON.stringify(payload, null, 2), "utf8");
+      return {
+        buffer,
+        filename,
+        summary: {
+          groups: Object.keys(store.groups || {}).length,
+          escrows: Object.keys(store.escrows || {}).length,
+          sales: Array.isArray(store.salesLog) ? store.salesLog.length : 0,
+          profiles: Object.keys(store.userProfiles || {}).length,
+          blacklist: Object.keys(store.blacklist || {}).length,
+          ticketFiles: Object.keys(escrowTickets).length
+        }
+      };
+    },
+
+    importFullBackupJson(rawBuffer) {
+      let text = Buffer.isBuffer(rawBuffer) ? rawBuffer.toString("utf8") : String(rawBuffer || "");
+      text = text.trim();
+
+      // Also support .js files if someone wrapped module.exports = { ... }
+      if (text.startsWith("module.exports")) {
+        text = text.replace(/^module\.exports\s*=\s*/, "").replace(/;\s*$/, "");
+      }
+
+      const parsed = JSON.parse(text);
+      const restoredStore = parsed && parsed.store && typeof parsed.store === "object"
+        ? parsed.store
+        : parsed;
+
+      if (!restoredStore || typeof restoredStore !== "object" || typeof restoredStore.groups !== "object") {
+        throw new Error("El archivo no tiene un formato válido de backup del bot (falta el objeto 'groups').");
+      }
+
+      const prevChatId = store.telegramAdminChatId || "";
+
+      // Replace store contents in place so all modules keep the same reference
+      for (const key of Object.keys(store)) {
+        delete store[key];
+      }
+      Object.assign(store, ensureEscrowStore(restoredStore));
+      if (!store.telegramAdminChatId && prevChatId) {
+        store.telegramAdminChatId = prevChatId;
+      }
+
+      // Restore escrow_tickets files if included in backup
+      let restoredFiles = 0;
+      if (parsed && parsed.escrowTickets && typeof parsed.escrowTickets === "object") {
+        const ticketsDir = path.join(DATA_DIR, "escrow_tickets");
+        if (!fs.existsSync(ticketsDir)) {
+          fs.mkdirSync(ticketsDir, { recursive: true });
+        }
+        for (const [fname, b64] of Object.entries(parsed.escrowTickets)) {
+          const safeName = path.basename(String(fname || ""));
+          if (!safeName || !b64) continue;
+          try {
+            fs.writeFileSync(path.join(ticketsDir, safeName), Buffer.from(String(b64), "base64"));
+            restoredFiles++;
+          } catch (err) {
+            console.error(`[RESTORE] Error restaurando ${safeName}:`, err.message || err);
+          }
+        }
+      }
+
+      syncHistoricalTradeStats(store);
+      saveStore(store);
+
+      const gCount = Object.keys(store.groups || {}).length;
+      const eCount = Object.keys(store.escrows || {}).length;
+      const sCount = Array.isArray(store.salesLog) ? store.salesLog.length : 0;
+      const pCount = Object.keys(store.userProfiles || {}).length;
+      const bCount = Object.keys(store.blacklist || {}).length;
+
+      return [
+        `✅ BASE DE DATOS Y LOGS RESTAURADOS CORRECTAMENTE`,
+        `• Grupos y configuraciones: ${gCount}`,
+        `• Compras/escrows: ${eCount}`,
+        `• Ventas registradas: ${sCount}`,
+        `• Perfiles de usuarios: ${pCount}`,
+        `• Lista negra: ${bCount}`,
+        `• Archivos de entradas/capturas: ${restoredFiles}`
+      ].join("\n");
     },
 
     async confirmEscrow(query) {

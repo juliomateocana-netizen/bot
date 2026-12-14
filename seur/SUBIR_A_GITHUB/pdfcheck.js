@@ -909,10 +909,87 @@ function extractTicketEventDetails(buffer, streams, metadata = {}) {
     }
   }
 
+const MONTH_NAME_TO_NUM = {
+  enero: 0, ene: 0, january: 0, jan: 0,
+  febrero: 1, feb: 1, february: 1,
+  marzo: 2, mar: 2, march: 2,
+  abril: 3, abr: 3, april: 3, apr: 3,
+  mayo: 4, may: 4,
+  junio: 5, jun: 5, june: 5,
+  julio: 6, jul: 6, july: 6,
+  agosto: 7, ago: 7, august: 7, aug: 7,
+  septiembre: 8, setiembre: 8, sep: 8, sept: 8, september: 8,
+  octubre: 9, oct: 9, october: 9,
+  noviembre: 10, nov: 10, november: 10,
+  diciembre: 11, dic: 11, december: 11, dec: 11
+};
+
+/**
+ * Parses an extracted event date string (with explicit year) into UTC midnight timestamp.
+ * Returns null if no explicit year or invalid date (to avoid false-positive expirations).
+ */
+function parseEventDateDayStart(dateText) {
+  const s = String(dateText || "").trim();
+  if (!s) return null;
+
+  // 1) ISO date: YYYY-MM-DD or YYYY/MM/DD
+  const isoM = s.match(/\b(20\d{2})[\/\-](0?[1-9]|1[0-2])[\/\-](0?[1-9]|[12]\d|3[01])\b/);
+  if (isoM) {
+    const year = Number(isoM[1]);
+    const month = Number(isoM[2]) - 1;
+    const day = Number(isoM[3]);
+    return Date.UTC(year, month, day);
+  }
+
+  // 2) Numeric European date: DD/MM/YYYY or DD-MM-YY or DD.MM.YYYY
+  const numM = s.match(/\b(0?[1-9]|[12]\d|3[01])[\/\-.](0?[1-9]|1[0-2])[\/\-.](20\d{2}|\d{2})\b/);
+  if (numM) {
+    const day = Number(numM[1]);
+    const month = Number(numM[2]) - 1;
+    const rawYear = Number(numM[3]);
+    const year = rawYear < 100 ? 2000 + rawYear : rawYear;
+    if (year >= 2000 && year <= 2100) {
+      return Date.UTC(year, month, day);
+    }
+  }
+
+  // 3) Textual date with explicit year: "18 de Abril 2026", "10 dic 2025", etc.
+  const textM = s.match(
+    new RegExp(`\\b(0?[1-9]|[12]\\d|3[01])\\s*(?:de\\s+|\\/|\\-|\\s)\\s*(${SPANISH_MONTHS_RX})\\.?(?:\\s*(?:de\\s+|del\\s+|\\/|\\-|\\s)\\s*(20\\d{2}))\\b`, "i")
+  );
+  if (textM) {
+    const day = Number(textM[1]);
+    const monthKey = textM[2].toLowerCase().replace(/\.$/, "");
+    const month = MONTH_NAME_TO_NUM[monthKey];
+    const year = Number(textM[3]);
+    if (month !== undefined && year >= 2000 && year <= 2100) {
+      return Date.UTC(year, month, day);
+    }
+  }
+
+  return null;
+}
+
+function isEventDateExpired(eventDateStr, nowDate = new Date()) {
+  const eventDayUtc = parseEventDateDayStart(eventDateStr);
+  if (eventDayUtc === null) return { eventDateTs: null, isExpired: false };
+
+  // Compare day-only against today (so an event happening TODAY is still valid!)
+  const todayUtc = Date.UTC(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
+  return {
+    eventDateTs: eventDayUtc,
+    isExpired: eventDayUtc < todayUtc
+  };
+}
+
+  const { eventDateTs, isExpired } = isEventDateExpired(eventDate);
+
   return {
     eventName,
     eventDate,
-    eventLocation
+    eventLocation,
+    eventDateTs,
+    isExpired
   };
 }
 

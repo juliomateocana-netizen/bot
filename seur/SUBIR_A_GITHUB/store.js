@@ -9,7 +9,8 @@ function createEmptyStore() {
     groups: {},
     blacklist: {},
     usedTickets: [],
-    userProfiles: {}
+    userProfiles: {},
+    salesLog: []
   };
 }
 
@@ -45,7 +46,8 @@ function ensureGroup(store, groupId, groupName = "") {
       name: groupName,
       members: {},
       invites: {},
-      lidToKey: {}
+      lidToKey: {},
+      config: null
     };
   }
   const group = store.groups[groupId];
@@ -53,7 +55,131 @@ function ensureGroup(store, groupId, groupName = "") {
   if (!group.members) group.members = {};
   if (!group.invites) group.invites = {};
   if (!group.lidToKey) group.lidToKey = {};
+  ensureGroupConfig(store, groupId, groupName);
   return group;
+}
+
+function ensureGroupConfig(store, groupId, groupName = "") {
+  const group = store.groups[groupId];
+  if (!group) return null;
+  if (!group.config || typeof group.config !== "object") {
+    group.config = {
+      enabled: true,
+      brandName: groupName || group.name || "",
+      admins: [],
+      paymentMethod: "bizum", // "bizum" | "redsys" | "both"
+      bizumNumbers: [],
+      commissionRate: 0.1,
+      redsys: {
+        merchantCode: "",
+        terminal: "001",
+        secretKey: "",
+        env: "prod"
+      },
+      addedAt: Date.now()
+    };
+  }
+  const cfg = group.config;
+  if (typeof cfg.enabled !== "boolean") cfg.enabled = true;
+  if (typeof cfg.brandName !== "string") cfg.brandName = groupName || group.name || "";
+  if (!Array.isArray(cfg.admins)) cfg.admins = [];
+  if (!["bizum", "redsys", "both"].includes(cfg.paymentMethod)) cfg.paymentMethod = "bizum";
+  if (!Array.isArray(cfg.bizumNumbers)) cfg.bizumNumbers = [];
+  if (typeof cfg.commissionRate !== "number" || cfg.commissionRate < 0 || cfg.commissionRate > 0.5) {
+    cfg.commissionRate = 0.1;
+  }
+  if (!cfg.redsys || typeof cfg.redsys !== "object") {
+    cfg.redsys = { merchantCode: "", terminal: "001", secretKey: "", env: "prod" };
+  }
+  if (!cfg.redsys.terminal) cfg.redsys.terminal = "001";
+  if (!cfg.redsys.env) cfg.redsys.env = "prod";
+  return cfg;
+}
+
+function getGroupBrandName(store, groupId, fallbackName = "") {
+  const group = store && store.groups && store.groups[groupId];
+  const cfgBrand = group && group.config && group.config.brandName ? group.config.brandName.trim() : "";
+  if (cfgBrand) return cfgBrand;
+  const gName = group && group.name ? group.name.trim() : "";
+  if (gName) return gName;
+  return String(fallbackName || "Compra Segura").trim();
+}
+
+function phonesMatch(phoneA, phoneB) {
+  const a = cleanPhone(phoneA);
+  const b = cleanPhone(phoneB);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length >= 9 && b.length >= 9 && (a.endsWith(b) || b.endsWith(a))) return true;
+  return false;
+}
+
+function getGroupAdminPhones(store, groupId) {
+  const group = store && store.groups && store.groups[groupId];
+  if (!group || !group.config || !Array.isArray(group.config.admins)) return [];
+  return group.config.admins.map((p) => cleanPhone(p)).filter(Boolean);
+}
+
+function isPhoneGroupAdmin(store, groupId, phone) {
+  const clean = cleanPhone(phone);
+  if (!clean) return false;
+  const admins = getGroupAdminPhones(store, groupId);
+  return admins.some((a) => phonesMatch(a, clean));
+}
+
+function getGroupsManagedByPhone(store, phone) {
+  const clean = cleanPhone(phone);
+  if (!clean || !store || !store.groups) return [];
+  const managed = [];
+  for (const [groupId, group] of Object.entries(store.groups)) {
+    if (!group || !group.config || !Array.isArray(group.config.admins)) continue;
+    if (group.config.admins.some((a) => phonesMatch(a, clean))) {
+      managed.push(groupId);
+    }
+  }
+  return managed;
+}
+
+function ensureSalesLog(store) {
+  if (!Array.isArray(store.salesLog)) {
+    store.salesLog = [];
+  }
+  return store.salesLog;
+}
+
+function recordSaleLog(store, saleEntry) {
+  if (!store || !saleEntry || !saleEntry.id) return false;
+  const list = ensureSalesLog(store);
+  if (list.some((s) => s && s.id === saleEntry.id)) return false;
+  list.push({
+    id: saleEntry.id,
+    groupId: saleEntry.groupId || "",
+    groupName: saleEntry.groupName || "Grupo",
+    buyer: saleEntry.buyer || "",
+    seller: saleEntry.seller || "",
+    quantity: Math.max(1, Number(saleEntry.quantity) || 1),
+    basePriceEur: Number(saleEntry.basePriceEur) || 0,
+    feeEur: Number(saleEntry.feeEur) || 0,
+    totalEur: Number(saleEntry.totalEur) || 0,
+    paymentMethod: saleEntry.paymentMethod || "Bizum",
+    eventName: saleEntry.eventName || "",
+    eventDate: saleEntry.eventDate || "",
+    completedAt: saleEntry.completedAt || Date.now()
+  });
+  return true;
+}
+
+function getSalesLog(store, filterQuery = "") {
+  const list = ensureSalesLog(store);
+  const q = String(filterQuery || "").trim().toLowerCase();
+  if (!q) return list;
+  return list.filter(
+    (s) =>
+      s &&
+      (String(s.groupName || "").toLowerCase().includes(q) ||
+        String(s.id || "").toLowerCase().includes(q) ||
+        String(s.eventName || "").toLowerCase().includes(q))
+  );
 }
 
 function cleanPhone(input) {
@@ -699,6 +825,14 @@ module.exports = {
   loadStore,
   saveStore,
   ensureGroup,
+  ensureGroupConfig,
+  getGroupBrandName,
+  phonesMatch,
+  getGroupAdminPhones,
+  isPhoneGroupAdmin,
+  getGroupsManagedByPhone,
+  recordSaleLog,
+  getSalesLog,
   cleanPhone,
   resolveStoredKey,
   normalizeMemberDefaults,

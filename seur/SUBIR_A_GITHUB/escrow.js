@@ -137,7 +137,9 @@ function getEscrowByAdminPollId(store, pollMsgId) {
   ensureEscrowStore(store);
   if (!pollMsgId) return null;
   return Object.values(store.escrows).find(
-    (e) => e.status === ESCROW_STATUS.WAITING_ADMIN_CONFIRM && e.adminPollMsgId === pollMsgId
+    (e) =>
+      e.status === ESCROW_STATUS.WAITING_ADMIN_CONFIRM &&
+      (e.adminPollMsgId === pollMsgId || (Array.isArray(e.adminPollMsgIds) && e.adminPollMsgIds.includes(pollMsgId)))
   ) || null;
 }
 

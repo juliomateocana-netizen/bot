@@ -57,9 +57,10 @@ async function createEscrowCheckoutSession({ escrow, basePriceEur }) {
   params.append("cancel_url", `${baseUrl}/pago-cancelado?escrow=${encodeURIComponent(escrow.id)}`);
 
   const qty = escrow.quantity || 1;
+  const brand = (escrow.brandName || escrow.sourceGroupName || "Compra Segura").trim();
   const ticketLabel = qty > 1
-    ? `${qty} entradas Masa Universitaria (${escrow.id})`
-    : `Entrada Masa Universitaria (${escrow.id})`;
+    ? `${qty} entradas ${brand} (${escrow.id})`
+    : `Entrada ${brand} (${escrow.id})`;
 
   // Line item 1: Ticket price
   params.append("line_items[0][price_data][currency]", "eur");

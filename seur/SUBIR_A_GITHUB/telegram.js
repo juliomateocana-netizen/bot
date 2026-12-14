@@ -46,6 +46,7 @@ function createTelegramBridge({
   let lastQrSentAt = 0;
   let hadDisconnectOrQr = false;
   let sentInitialReady = false;
+  let awaitingDbRestoreUntil = 0;
   const startedAt = Date.now();
 
   function isConfigured() {
@@ -196,6 +197,20 @@ function createTelegramBridge({
     return await tgRequest("sendDocument", form);
   }
 
+  async function downloadTelegramFile(fileId) {
+    if (!cleanToken || !fileId) throw new Error("Falta file_id de Telegram.");
+    const fileMeta = await tgRequest("getFile", { file_id: fileId });
+    if (!fileMeta || !fileMeta.file_path) {
+      throw new Error("Telegram no devolvió file_path para este archivo.");
+    }
+    const downloadUrl = `${TELEGRAM_API_BASE}/file/bot${cleanToken}/${fileMeta.file_path}`;
+    const res = await fetch(downloadUrl);
+    if (!res.ok) {
+      throw new Error(`Error descargando archivo de Telegram (HTTP ${res.status}).`);
+    }
+    return Buffer.from(await res.arrayBuffer());
+  }
+
   async function deleteMessageSafe(chatId, messageId) {
     if (!chatId || !messageId || !cleanToken) return;
     try {
@@ -254,6 +269,7 @@ function createTelegramBridge({
       ``,
       `🎟️ <b>COMPRAS SEGURAS (ESCROW)</b>`,
       `• <code>/list</code> (o <code>/pendientes</code>) — Ver compras pendientes de pago/confirmación`,
+      `• <code>/ventas [grupo]</code> — Ver lista de todas las ventas completadas y totales`,
       `• <code>/confirm &lt;CS-X o teléfono&gt;</code> — Confirmar Bizum y entregar PDF al comprador`,
       `• <code>/rechazar &lt;CS-X&gt;</code> — Rechazar pago y avisar al comprador`,
       `• <code>/cancelar &lt;CS-X&gt;</code> — Cancelar una compra activa`,
@@ -270,7 +286,9 @@ function createTelegramBridge({
       `• <code>/unban &lt;teléfono&gt;</code> — Quitar teléfono de la lista negra`,
       `• <code>/blacklist</code> — Ver la lista negra actual`,
       ``,
-      `⚙️ <b>UTILIDADES</b>`,
+      `⚙️ <b>UTILIDADES Y BACKUP</b>`,
+      `• <code>/logs</code> — Descargar backup completo (.json) con todos los logs, grupos, entradas, compras y ventas`,
+      `• <code>/db</code> — Restaurar el backup (.json/.js) que descargaste con /logs`,
       `• <code>/grupos</code> — Ver grupos activos y número de miembros`,
       `• <code>/chatid</code> — Ver tu chat_id para fijarlo en Render`,
       `• <code>/help</code> — Mostrar este menú de comandos`
@@ -390,6 +408,12 @@ function createTelegramBridge({
 
     if (cmd === "/list" || cmd === "/pendientes") {
       const text = actions.listPendingEscrows();
+      await sendMessage(chatId, escapeHtml(text));
+      return;
+    }
+
+    if (cmd === "/ventas" || cmd === "/sales") {
+      const text = actions.listSales(args);
       await sendMessage(chatId, escapeHtml(text));
       return;
     }
@@ -534,10 +558,79 @@ function createTelegramBridge({
       return;
     }
 
+    if (cmd === "/logs" || cmd === "/backup") {
+      await sendMessage(chatId, "📦 Generando backup completo (grupos, compras, ventas, usuarios, entradas y logs)...");
+      const backup = actions.exportFullBackupJson();
+      const s = backup.summary || {};
+      const caption =
+        `💾 <b>Backup completo — ${escapeHtml(botName)}</b>\n` +
+        `• Grupos: <b>${s.groups || 0}</b> · Perfiles: <b>${s.profiles || 0}</b>\n` +
+        `• Compras/Escrows: <b>${s.escrows || 0}</b> · Ventas: <b>${s.sales || 0}</b>\n` +
+        `• Lista negra: <b>${s.blacklist || 0}</b> · Archivos PDF/Bizum: <b>${s.ticketFiles || 0}</b>\n\n` +
+        `<i>Guarda este archivo. Si el bot se reinicia, usa <code>/db</code> y envíamelo para restaurar todo.</i>`;
+      await sendDocumentBuffer(chatId, backup.buffer, backup.filename, "application/json", caption);
+      return;
+    }
+
+    if (cmd === "/db" || cmd === "/restore") {
+      awaitingDbRestoreUntil = Date.now() + 10 * 60 * 1000;
+      await sendMessage(
+        chatId,
+        `📥 <b>Restaurar base de datos y logs</b>\n` +
+          `Envíame ahora el archivo <code>.json</code> (o <code>.js</code>) que descargaste con <code>/logs</code>.\n` +
+          `<i>Tienes 10 minutos para adjuntarlo. Escribe <code>/cancelar_db</code> para cancelar.</i>`
+      );
+      return;
+    }
+
+    if (cmd === "/cancelar_db") {
+      awaitingDbRestoreUntil = 0;
+      await sendMessage(chatId, "❌ Restauración cancelada.");
+      return;
+    }
+
     await sendMessage(
       chatId,
       `❓ Comando no reconocido: <code>${escapeHtml(cmd)}</code>\nUsa <code>/help</code> para ver todos los comandos de admin.`
     );
+  }
+
+  async function handleDocument(msg) {
+    const chatId = String(msg.chat.id);
+    if (!isAuthorizedUser(msg)) {
+      await sendMessage(chatId, "🔒 Acceso denegado. Este bot es privado del administrador.");
+      return;
+    }
+    setAdminChatId(chatId);
+
+    const doc = msg.document;
+    const captionCmd = String(msg.caption || "").trim().toLowerCase();
+    const isDirectDbCaption = captionCmd === "/db" || captionCmd === "/restore";
+    const isAwaiting = awaitingDbRestoreUntil > Date.now();
+
+    if (!isAwaiting && !isDirectDbCaption) {
+      await sendMessage(
+        chatId,
+        `📄 Recibí <code>${escapeHtml((doc && doc.file_name) || "archivo")}</code>.\nSi quieres restaurarlo como base de datos, escribe primero <code>/db</code> y luego reenvíame el archivo.`
+      );
+      return;
+    }
+
+    const fileName = String((doc && doc.file_name) || "");
+    if (!/\.(json|js)$/i.test(fileName) && !(doc && doc.mime_type && doc.mime_type.includes("json"))) {
+      await sendMessage(chatId, "❗ Envía un archivo <code>.json</code> o <code>.js</code> generado con <code>/logs</code>.");
+      return;
+    }
+
+    awaitingDbRestoreUntil = 0;
+    await sendMessage(chatId, `⏳ Descargando y cargando <code>${escapeHtml(fileName || "backup.json")}</code>...`);
+    try {
+      const buf = await downloadTelegramFile(doc.file_id);
+      const resultText = actions.importFullBackupJson(buf);
+      await sendMessage(chatId, escapeHtml(resultText));
+    } catch (err) {
+      await sendMessage(chatId, `❌ Error restaurando la base de datos: ${escapeHtml(err.message || String(err))}`);
+    }
   }
 
   async function registerBotCommands() {
@@ -548,6 +641,9 @@ function createTelegramBridge({
           { command: "estado", description: "Estado del bot y WhatsApp" },
           { command: "qr", description: "Enviar código QR actual de WhatsApp" },
           { command: "list", description: "Compras pendientes de Bizum/confirmación" },
+          { command: "ventas", description: "Lista de ventas completadas por grupo" },
+          { command: "logs", description: "Descargar backup completo (.json)" },
+          { command: "db", description: "Restaurar backup (.json/.js) de /logs" },
           { command: "confirm", description: "Confirmar pago de una compra (CS-X o tel)" },
           { command: "id", description: "Ver informe, PDF y Bizum de una compra" },
           { command: "ig", description: "Buscar ficha e Instagram de un usuario" },
@@ -579,7 +675,19 @@ function createTelegramBridge({
             if (typeof upd.update_id === "number") {
               pollingOffset = Math.max(pollingOffset, upd.update_id + 1);
             }
-            if (upd.message && upd.message.text) {
+            if (upd.message && upd.message.document) {
+              try {
+                await handleDocument(upd.message);
+              } catch (err) {
+                console.error("[TELEGRAM] Error procesando documento:", err.message || err);
+                if (upd.message.chat && upd.message.chat.id) {
+                  await sendMessage(
+                    String(upd.message.chat.id),
+                    `❌ Error procesando el archivo: ${escapeHtml(err.message || String(err))}`
+                  ).catch(() => {});
+                }
+              }
+            } else if (upd.message && upd.message.text) {
               try {
                 await handleCommand(upd.message);
               } catch (err) {
@@ -690,6 +798,26 @@ function createTelegramBridge({
     );
   }
 
+  async function notifySale(sale) {
+    if (!cleanToken || !sale) return;
+    const chatId = getAdminChatId();
+    if (!chatId) return;
+
+    const lines = [
+      `💰 <b>NUEVA VENTA COMPLETADA — ${escapeHtml(sale.id)}</b>`,
+      `🏷️ <b>Grupo:</b> ${escapeHtml(sale.groupName || "Grupo")}`,
+      `💳 <b>Método:</b> ${escapeHtml(sale.paymentMethod || "Bizum")}`,
+      `🛒 <b>Comprador:</b> ${escapeHtml(sale.buyer || "-")}`,
+      `🎟️ <b>Vendedor:</b> ${escapeHtml(sale.seller || "-")}`,
+      `🎫 <b>Entradas:</b> ${escapeHtml(String(sale.quantity || 1))}`,
+      sale.eventName ? `🎉 <b>Evento:</b> ${escapeHtml(sale.eventName)}` : null,
+      sale.eventDate ? `📅 <b>Fecha:</b> ${escapeHtml(sale.eventDate)}` : null,
+      `💶 <b>Total:</b> ${Number(sale.totalEur || 0).toFixed(2)} € (Vendedor: ${Number(sale.basePriceEur || 0).toFixed(2)} € · Comisión: ${Number(sale.feeEur || 0).toFixed(2)} €)`
+    ].filter(Boolean);
+
+    await sendMessage(chatId, lines.join("\n"));
+  }
+
   return {
     isConfigured,
     getAdminChatId,
@@ -697,6 +825,7 @@ function createTelegramBridge({
     notifyQr,
     notifyConnected,
     notifyDisconnected,
+    notifySale,
     sendMessage
   };
 }
