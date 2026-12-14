@@ -41,6 +41,7 @@ const {
   syncHistoricalTradeStats,
   recordUserRating,
   getUserTradeStats,
+  getSellerTag,
   setMemberVerified,
   recordInvite,
   formatDate
@@ -442,16 +443,24 @@ function formatUserIgCard(found, storeObj) {
   const banned = isBlacklisted(storeObj, profile);
 
   const tradeStats = getUserTradeStats(storeObj, profile);
+  const sellerTag = getSellerTag(tradeStats.ticketsSold, tradeStats.sales);
+  const ticketsSoldCount = Math.max(tradeStats.ticketsSold, tradeStats.sales);
   const ratingStr = tradeStats.ratingPct !== null
     ? ` · ⭐ ${tradeStats.ratingPct}% (${tradeStats.ratingsPositive}👍/${tradeStats.ratingsNegative}⚠️)`
     : "";
+  const verifiedGreetingStr = stats
+    ? (stats.verifiedGreeting !== false ? "✅ Verificado en el grupo" : "⏳ Pendiente de verificación")
+    : "ℹ️ Sin registro en grupo";
+
   const lines = [
-    `🔎 *PERFIL DE USUARIO*`,
+    `🔎 *PERFIL COMPLETO DE USUARIO (ADMIN)*`,
     `👤 *Nombre:* ${name}`,
     `📱 *Teléfono:* ${phone}`,
     profile.lid ? `🆔 *LID:* ${profile.lid}` : null,
     `📸 *Instagram:* ${ig}`,
     `💻 *Dispositivo:* ${device}`,
+    `🛡️ *Verificación:* ${verifiedGreetingStr}`,
+    sellerTag ? `🏷️ *Rango:* ${sellerTag.badge} (${ticketsSoldCount} ent. vendidas)` : `🏷️ *Rango:* Sin ventas aún`,
     `🛒 *Compras:* ${tradeStats.purchases} · 🎟️ *Ventas:* ${tradeStats.sales}${ratingStr}`
   ].filter(Boolean);
 
@@ -460,11 +469,106 @@ function formatUserIgCard(found, storeObj) {
     lines.push(
       `📊 *Historial:* ${stats.messageCount} msgs · ${stats.reports} rep. · ${stats.fakeTicketAttempts} PDF falso · Desde ${since}`
     );
-    if (stats.verified) lines.push("✅ Marcado como *fiable*");
+    if (stats.verified) lines.push("✅ Marcado como *vendedor fiable* por admins");
   }
   if (banned) {
     lines.push("🔨 *ESTADO: EN LISTA NEGRA*");
   }
+  return lines.join("\n");
+}
+
+function formatPublicProfileCard(targetIdentity, storeObj, groupObj, mentionTag) {
+  const tradeStats = getUserTradeStats(storeObj, targetIdentity);
+  const sellerTag = getSellerTag(tradeStats.ticketsSold, tradeStats.sales);
+  const ticketsSoldCount = Math.max(tradeStats.ticketsSold, tradeStats.sales);
+  const memberRec =
+    groupObj && groupObj.members
+      ? (groupObj.members[targetIdentity.key] ||
+          (targetIdentity.lid && groupObj.lidToKey && groupObj.members[groupObj.lidToKey[targetIdentity.lid]]) ||
+          Object.values(groupObj.members).find(
+            (m) =>
+              m &&
+              ((targetIdentity.lid && m.lid === targetIdentity.lid) ||
+                (targetIdentity.phone && m.phone && phonesMatch(m.phone, targetIdentity.phone)))
+          ))
+      : null;
+
+  const lines = [`📊 *Perfil de ${mentionTag}*`];
+  if (sellerTag) {
+    lines.push(`🏷️ Rango: *${sellerTag.badge}*`);
+  }
+  if (memberRec) {
+    lines.push(
+      memberRec.verifiedGreeting !== false
+        ? `✅ *Cuenta verificada*`
+        : `⏳ *Pendiente de verificación*`
+    );
+    if (memberRec.verified) {
+      lines.push(`🛡️ *Verificado por admins*`);
+    }
+  }
+  lines.push(`🛒 Compras realizadas: *${tradeStats.purchases}*`);
+  lines.push(
+    ticketsSoldCount > tradeStats.sales
+      ? `🎟️ Ventas realizadas: *${tradeStats.sales}* (${ticketsSoldCount} entradas)`
+      : `🎟️ Ventas realizadas: *${tradeStats.sales}*`
+  );
+  if (tradeStats.ratingPct !== null) {
+    lines.push(`⭐ Fiabilidad: *${tradeStats.ratingPct}%* (${tradeStats.ratingsPositive} 👍 / ${tradeStats.ratingsNegative} ⚠️)`);
+  }
+  if (memberRec && Array.isArray(memberRec.reports) && memberRec.reports.length > 0) {
+    lines.push(`⚠️ Alertas/reportes activos: *${memberRec.reports.length}*`);
+  }
+  return lines.join("\n");
+}
+
+function buildHelpText(brandName, { isGroupAdmin = false, isSuper = false } = {}) {
+  const lines = [
+    `🎟️ *${brandName}* — Comandos disponibles:`,
+    ``,
+    `📌 *En el grupo:*`,
+    `• \`!compra @vendedor\` — Compra segura guiada por privado`,
+    `• \`!compra @vendedor <precio> [cantidad]\` — Compra segura directa`,
+    `• \`!perfil\` / \`!perfil @usuario\` — Ver tu perfil o el de otro usuario (rango, verificación y ventas)`,
+    `• \`!yo\` — Ver tu historial de compras, ventas y rango`,
+    `• \`!sospechosos\` — Ver cuentas con alertas o reportes`,
+    `• \`!reportar @usuario motivo\` — Reportar a un posible estafador`,
+    `• \`!help\` — Ver esta lista de comandos`,
+    ``,
+    `💬 *Por privado con el bot:*`,
+    `• \`!estado\` — Ver tus compras activas`,
+    `• \`!pagado\` — Avisar de que ya enviaste el Bizum`,
+    `• \`!cancelar\` — Cancelar una compra activa`
+  ];
+
+  if (isGroupAdmin || isSuper) {
+    lines.push(
+      ``,
+      `👮 *Comandos de Admin (en tu grupo):*`,
+      `• \`!perfil @usuario\` — Recibir por privado la ficha completa del usuario`,
+      `• \`!verify @todos\` / \`!verify @usuario\` — Verificar miembros pendientes`,
+      `• \`!fiable @usuario\` / \`!fiable quitar @usuario\` — Marcar o quitar vendedor fiable`,
+      `• \`!limpiar @usuario\` — Borrar reportes de un usuario`,
+      `• \`!ig @usuario\` — Consultar Instagram y ficha del usuario`,
+      `• \`!id <código>\` — Recibir informe completo de una compra (PDF + Bizum)`,
+      ``,
+      `🔐 *Comandos de Admin (por privado):*`,
+      `• \`!list\` / \`!pendientes\` — Ver compras pendientes de tu grupo`,
+      `• \`!confirm <CS-X o teléfono>\` — Confirmar Bizum y entregar PDF`,
+      `• \`SI\` / \`NO\` — Aprobar o rechazar una compra pendiente`,
+      `• \`!perfil <teléfono o nombre>\` / \`!ig <teléfono>\` — Ficha completa de un usuario`,
+      `• \`!id <código>\` — Ver informe de una compra`
+    );
+  }
+
+  if (isSuper) {
+    lines.push(
+      ``,
+      `🎛️ *Super Admin (por privado):*`,
+      `• \`menu\` / \`!panel\` — Abrir panel interactivo multi-grupo`
+    );
+  }
+
   return lines.join("\n");
 }
 
@@ -503,7 +607,37 @@ function isSuperAdmin(identity) {
 
 function getIdentityResolvedPhone(identity) {
   if (!identity) return "";
-  return cleanPhone(identity.phone || (identity.lid && lidToPhoneCache.get(identity.lid)) || "");
+  const direct = cleanPhone(identity.phone || (identity.lid && lidToPhoneCache.get(identity.lid)) || "");
+  if (direct) return direct;
+  if (identity.lid && store) {
+    if (store.userProfiles) {
+      for (const p of Object.values(store.userProfiles)) {
+        if (!p || p.lid !== identity.lid || !p.phone) continue;
+        const resolved = cleanPhone(p.phone);
+        if (resolved) {
+          cacheLidPhone(identity.lid, resolved);
+          return resolved;
+        }
+      }
+    }
+    if (store.groups) {
+      for (const g of Object.values(store.groups)) {
+        if (!g) continue;
+        const mappedKey = g.lidToKey && g.lidToKey[identity.lid];
+        const m =
+          (mappedKey && g.members && g.members[mappedKey]) ||
+          (g.members && Object.values(g.members).find((x) => x && x.lid === identity.lid && x.phone));
+        if (m && m.phone) {
+          const resolved = cleanPhone(m.phone);
+          if (resolved) {
+            cacheLidPhone(identity.lid, resolved);
+            return resolved;
+          }
+        }
+      }
+    }
+  }
+  return "";
 }
 
 function isGroupOwnerOrAdmin(groupId, identity) {
@@ -585,6 +719,27 @@ function normalizePhoneWithCountry(raw) {
   return digits;
 }
 
+function parsePhoneListInput(rawText) {
+  const cleaned = String(rawText || "").replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+  if (!cleaned) return [];
+  const results = [];
+  for (const chunk of cleaned.split(/[,;\n]+/)) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+    const allDigits = cleanPhone(trimmed);
+    if (allDigits.length > 15) {
+      for (const part of trimmed.split(/\s+/).filter(Boolean)) {
+        const norm = normalizePhoneWithCountry(part);
+        if (norm.length >= 9) results.push(norm);
+      }
+    } else {
+      const norm = normalizePhoneWithCountry(trimmed);
+      if (norm.length >= 9) results.push(norm);
+    }
+  }
+  return results;
+}
+
 function maskSecret(secret) {
   const s = String(secret || "").trim();
   if (!s) return "No configurada";
@@ -622,6 +777,22 @@ function recordAndNotifySale(escrow, paymentMethodLabel = "Bizum") {
         console.error("[TELEGRAM] Error notificando venta:", err.message || err);
       });
     }
+  }
+
+  // Announce seller rank upgrade automatically in the group
+  if (escrow._sellerTagUpgraded && escrow.sourceGroupId && sock && botStatus === "ready") {
+    const { newTag, ticketsSold } = escrow._sellerTagUpgraded;
+    delete escrow._sellerTagUpgraded;
+    const mentionJid =
+      (escrow.seller && (escrow.seller.rawId || escrow.seller.lid || (escrow.seller.phone ? phoneToJid(escrow.seller.phone) : ""))) || "";
+    const mentionTag = mentionJid ? `@${jidUser(mentionJid)}` : formatParty(escrow.seller);
+    const qtyText = ticketsSold === 1 ? "1 entrada vendida" : `${ticketsSold} entradas vendidas`;
+    sock.sendMessage(escrow.sourceGroupId, {
+      text: `🎉 *¡Nuevo rango de vendedor!*\n${mentionTag} ha obtenido el tag *${newTag.badge}* (${qtyText} por Compra Segura).`,
+      mentions: mentionJid ? [mentionJid] : []
+    }).catch((err) => {
+      console.error("[TAG] Error anunciando nuevo rango:", err.message || err);
+    });
   }
 }
 
@@ -935,21 +1106,20 @@ async function handleSuperAdminPanel(senderJid, rawArgs) {
   }
 
   if (sub === "admin" || sub === "addadmin") {
-    const rawPhones = rest.slice(1).join(" ").split(/[,\s]+/).filter(Boolean);
-    if (rawPhones.length === 0) {
+    const rawText = rest.slice(1).join(" ").trim();
+    if (!rawText) {
       await sendText(senderJid, `❗ Uso: \`!panel admin ${index} 612345678\` (puedes poner varios separados por coma)`);
       return;
     }
+    const parsedPhones = parsePhoneListInput(rawText);
     const added = [];
-    for (const p of rawPhones) {
-      const normalized = normalizePhoneWithCountry(p);
-      if (normalized.length < 9) continue;
+    for (const normalized of parsedPhones) {
       if (!config.admins.some((existing) => phonesMatch(existing, normalized))) {
         config.admins.push(normalized);
         added.push(`+${normalized}`);
       }
     }
-    saveStore(store);
+    saveStore(store, { immediate: true });
     await sendText(
       senderJid,
       added.length > 0
@@ -968,7 +1138,7 @@ async function handleSuperAdminPanel(senderJid, rawArgs) {
     }
     const before = config.admins.length;
     config.admins = config.admins.filter((a) => !phonesMatch(a, normalized));
-    saveStore(store);
+    saveStore(store, { immediate: true });
     await sendText(
       senderJid,
       config.admins.length < before
@@ -2422,12 +2592,12 @@ async function handlePrivateMessage(rawMsg) {
       return;
     }
 
-    // !ig <número / @user> in private chat
-    if (first === "!ig") {
+    // !ig / !perfil <número / @user> in private chat (Admins)
+    if (first === "!ig" || first === "!perfil") {
       const query = tokens.slice(1).join(" ").trim();
       const mentionedJids = getMentionedJids(rawMsg);
       if (!query && mentionedJids.length === 0) {
-        await sendText(senderJid, "❗ Uso: `!ig <número o nombre>`");
+        await sendText(senderJid, `❗ Uso: \`${first} <número o nombre>\``);
         return;
       }
       const mentionId = mentionedJids.length > 0 ? identityFromJid(mentionedJids[0]) : null;
@@ -2548,6 +2718,18 @@ async function handlePrivateMessage(rawMsg) {
       });
       return;
     }
+  }
+
+  // 2) !help in private chat
+  if (first === "!help") {
+    await sendText(
+      senderJid,
+      buildHelpText(BOT_NAME, {
+        isGroupAdmin: managedGroupIds.length > 0,
+        isSuper: isSuperAdmin(sender)
+      })
+    );
+    return;
   }
 
   // 2) !estado
@@ -2986,7 +3168,7 @@ async function handleGroupMessage(rawMsg) {
   const command = parts[0].toLowerCase();
   const args = parts.slice(1).join(" ").trim();
 
-  const supportedCommands = ["!help", "!yo", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify", "!ig", "!id"];
+  const supportedCommands = ["!help", "!yo", "!perfil", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify", "!ig", "!id"];
   if (!supportedCommands.includes(command)) return;
 
   const cooldownKey = `${groupId}:${sender.key}`;
@@ -2999,47 +3181,89 @@ async function handleGroupMessage(rawMsg) {
 
   // 0. !help
   if (command === "!help") {
+    const isAdminHere = isGroupOwnerOrAdmin(groupId, sender) || isSenderAdminInMeta(meta, sender);
     await replyPrivately(
       rawMsg,
       sender,
-      [
-        `🎟️ *${brandName}* — Comandos:`,
-        `• *!compra @vendedor* — Compra segura guiada por privado`,
-        `• *!compra @vendedor <precio> [cantidad]* — Compra segura directa`,
-        `• *!yo* — Ver cuántas compras y ventas completadas llevas`,
-        `• *!sospechosos* — Ver cuentas con alertas o reportes`,
-        `• *!reportar @user motivo* — Reportar a un posible estafador`,
-        `• *!help* — Ver esta lista`,
-        `_(Admins: !fiable / !limpiar / !verify @todos)_`
-      ].join("\n")
+      buildHelpText(brandName, {
+        isGroupAdmin: isAdminHere,
+        isSuper: isSuperAdmin(sender)
+      })
     );
     return;
   }
 
-  // 0a. !yo -> replies publicly in the group with the user's completed purchases & sales
+  // 0a. !yo -> replies publicly in the group with the user's completed purchases, sales, tag & verification
   if (command === "!yo") {
-    const tradeStats = getUserTradeStats(store, sender);
     const mentionJid = rawMsg.key.participant || sender.rawId || sender.lid || "";
     const mentionTag = mentionJid ? `@${jidUser(mentionJid)}` : formatDisplayName(sender);
     const groupObj = ensureGroup(store, groupId, groupName);
-    const memberRec = groupObj.members && groupObj.members[sender.key];
-    const verifiedLine = memberRec && memberRec.verified ? "\n✅ *Vendedor verificado*" : "";
-
-    const ratingLine = tradeStats.ratingPct !== null
-      ? `\n⭐ Fiabilidad: *${tradeStats.ratingPct}%* (${tradeStats.ratingsPositive} 👍 / ${tradeStats.ratingsNegative} ⚠️)`
-      : "";
-
-    const msgText = [
-      `📊 *Historial de ${mentionTag}*`,
-      `🛒 Compras realizadas: *${tradeStats.purchases}*`,
-      `🎟️ Ventas realizadas: *${tradeStats.sales}*`
-    ].join("\n") + ratingLine + verifiedLine;
+    const msgText = formatPublicProfileCard(sender, store, groupObj, mentionTag);
 
     await sock.sendMessage(
       groupId,
       {
         text: msgText,
         mentions: mentionJid ? [mentionJid] : []
+      },
+      { quoted: rawMsg }
+    );
+    return;
+  }
+
+  // 0a2. !perfil [@usuario]
+  //   - Without target: shows sender's own public profile in the group
+  //   - With target & sender is Admin: sends FULL user info card to admin's DM
+  //   - With target & regular user: shows target's public profile in the group
+  if (command === "!perfil") {
+    const groupObj = ensureGroup(store, groupId, groupName);
+    const hasTarget = Boolean(args) || mentionedJids.length > 0;
+
+    if (!hasTarget) {
+      const mentionJid = rawMsg.key.participant || sender.rawId || sender.lid || "";
+      const mentionTag = mentionJid ? `@${jidUser(mentionJid)}` : formatDisplayName(sender);
+      const msgText = formatPublicProfileCard(sender, store, groupObj, mentionTag);
+      await sock.sendMessage(
+        groupId,
+        {
+          text: msgText,
+          mentions: mentionJid ? [mentionJid] : []
+        },
+        { quoted: rawMsg }
+      );
+      return;
+    }
+
+    const lookup = findParticipantInMeta(meta, args, mentionedJids);
+    const targetIdentity = lookup.status === "found" ? lookup.participant : null;
+    const isAdminHere = isGroupOwnerOrAdmin(groupId, sender) || isSenderAdminInMeta(meta, sender);
+
+    if (isAdminHere) {
+      const found = findUserProfile(store, args, targetIdentity);
+      if (!found) {
+        await replyPrivately(rawMsg, sender, `❌ No tengo datos guardados de *${args || "ese usuario"}*.`);
+        return;
+      }
+      try {
+        await sock.sendMessage(groupId, { react: { text: "📩", key: rawMsg.key } });
+      } catch (_) {}
+      await replyPrivately(rawMsg, sender, formatUserIgCard(found, store));
+      return;
+    }
+
+    if (!targetIdentity) {
+      await replyPrivately(rawMsg, sender, "❌ Usuario no encontrado en el grupo. Uso: `!perfil @usuario`");
+      return;
+    }
+
+    const targetMentionJid = targetIdentity.rawId || targetIdentity.lid || (targetIdentity.phone ? phoneToJid(targetIdentity.phone) : "");
+    const targetTag = targetMentionJid ? `@${jidUser(targetMentionJid)}` : formatDisplayName(targetIdentity);
+    const msgText = formatPublicProfileCard(targetIdentity, store, groupObj, targetTag);
+    await sock.sendMessage(
+      groupId,
+      {
+        text: msgText,
+        mentions: targetMentionJid ? [targetMentionJid] : []
       },
       { quoted: rawMsg }
     );
@@ -3189,10 +3413,13 @@ async function handleGroupMessage(rawMsg) {
     // Mode A: Guided private flow -> "!compra @vendedor" (no price/quantity given)
     if (extraTokens.length === 0) {
       const enrichedBuyer = await enrichIdentityWithLidMapping({ ...sender });
+      const sellerTrade = getUserTradeStats(store, seller);
+      const sellerTag = getSellerTag(sellerTrade.ticketsSold, sellerTrade.sales);
+      const sellerBadgeLine = sellerTag ? `🏷️ Rango del vendedor: *${sellerTag.badge}*\n` : "";
       const sentJid = await replyPrivately(
         rawMsg,
         enrichedBuyer,
-        `🎟️ *${brandName} — Compra Segura con ${formatParty(seller)}*\n¿Cuántas entradas le vas a comprar a *${formatParty(seller)}*?\n_(Responde aquí con un número, ej: \`1\` o \`2\`, o escribe \`!cancelar\`)_`
+        `🎟️ *${brandName} — Compra Segura con ${formatParty(seller)}*\n${sellerBadgeLine}¿Cuántas entradas le vas a comprar a *${formatParty(seller)}*?\n_(Responde aquí con un número, ej: \`1\` o \`2\`, o escribe \`!cancelar\`)_`
       );
 
       setCompraWizard({

@@ -596,7 +596,9 @@ function findUserProfile(store, query, mentionedIdentity = null) {
         messageCount: m.messageCount || 0,
         reports: Array.isArray(m.reports) ? m.reports.length : 0,
         fakeTicketAttempts: m.fakeTicketAttempts || 0,
-        verified: Boolean(m.verified)
+        verified: Boolean(m.verified),
+        verifiedGreeting: m.verifiedGreeting !== false,
+        rejoinCount: m.rejoinCount || 0
       });
     }
   }
@@ -782,6 +784,15 @@ function identityMatchesProfile(a, b) {
   return false;
 }
 
+function getSellerTag(ticketsSold, salesCount = 0) {
+  const count = Math.max(Number(ticketsSold) || 0, Number(salesCount) || 0);
+  if (count >= 50) return { level: 4, label: "Mejores Vendedores", badge: "👑 Mejores Vendedores", emoji: "👑", min: 50 };
+  if (count >= 15) return { level: 3, label: "Top Vendedor", badge: "🔥 Top Vendedor", emoji: "🔥", min: 15 };
+  if (count >= 5) return { level: 2, label: "Vendedor Fiable", badge: "✅ Vendedor Fiable", emoji: "✅", min: 5 };
+  if (count >= 1) return { level: 1, label: "Vendedor", badge: "🎟️ Vendedor", emoji: "🎟️", min: 1 };
+  return null;
+}
+
 function recordCompletedTrade(store, escrow) {
   if (!store || !escrow || escrow.statsRecorded) return false;
   const qty = Math.max(1, Number(escrow.quantity) || 1);
@@ -809,11 +820,26 @@ function recordCompletedTrade(store, escrow) {
       lid: escrow.seller.lid || "",
       name: escrow.seller.name || ""
     };
+    const prevStats = getUserTradeStats(store, sellerId);
+    const prevTag = getSellerTag(prevStats.ticketsSold, prevStats.sales);
+
     const sellerProfile = updateUserProfile(store, sellerId, {});
     if (sellerProfile) {
       sellerProfile.salesCount = (Number(sellerProfile.salesCount) || 0) + 1;
       sellerProfile.ticketsSold = (Number(sellerProfile.ticketsSold) || 0) + qty;
       sellerProfile.lastSaleAt = now;
+
+      const newStats = getUserTradeStats(store, sellerId);
+      const newTag = getSellerTag(newStats.ticketsSold, newStats.sales);
+      sellerProfile.sellerTag = newTag ? newTag.label : "";
+
+      if (newTag && (!prevTag || newTag.level > prevTag.level)) {
+        escrow._sellerTagUpgraded = {
+          prevTag,
+          newTag,
+          ticketsSold: Math.max(newStats.ticketsSold, newStats.sales)
+        };
+      }
     }
   }
 
@@ -927,6 +953,7 @@ module.exports = {
   syncHistoricalTradeStats,
   recordUserRating,
   getUserTradeStats,
+  getSellerTag,
   setMemberVerified,
   recordInvite,
   getInviteCount,

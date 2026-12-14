@@ -36,19 +36,21 @@ function createAdminMenuController({
   const textPrompts = new Map(); // chatJid -> { action, groupId, index, data, createdAt }
   const PROMPT_TTL_MS = 10 * 60 * 1000;
 
-  function clearPrompt(chatJid) {
-    textPrompts.delete(chatJid);
+  const PROMPT_KEY = "superadmin";
+
+  function clearPrompt(_chatJid) {
+    textPrompts.delete(PROMPT_KEY);
   }
 
-  function setPrompt(chatJid, promptObj) {
-    textPrompts.set(chatJid, { ...promptObj, createdAt: Date.now() });
+  function setPrompt(_chatJid, promptObj) {
+    textPrompts.set(PROMPT_KEY, { ...promptObj, createdAt: Date.now() });
   }
 
-  function getActivePrompt(chatJid) {
-    const p = textPrompts.get(chatJid);
+  function getActivePrompt(_chatJid) {
+    const p = textPrompts.get(PROMPT_KEY);
     if (!p) return null;
     if (Date.now() - p.createdAt > PROMPT_TTL_MS) {
-      textPrompts.delete(chatJid);
+      textPrompts.delete(PROMPT_KEY);
       return null;
     }
     return p;
@@ -550,10 +552,25 @@ function createAdminMenuController({
 
     if (p.action === "ADD_ADMIN") {
       clearPrompt(chatJid);
+      const cleanedBody = String(body || "").replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+      const parsedPhones = [];
+      for (const chunk of cleanedBody.split(/[,;\n]+/)) {
+        const trimmed = chunk.trim();
+        if (!trimmed) continue;
+        const allDigits = trimmed.replace(/\D/g, "");
+        if (allDigits.length > 15) {
+          for (const part of trimmed.split(/\s+/).filter(Boolean)) {
+            const norm = normalizePhoneWithCountry(part);
+            if (norm.length >= 9) parsedPhones.push(norm);
+          }
+        } else {
+          const norm = normalizePhoneWithCountry(trimmed);
+          if (norm.length >= 9) parsedPhones.push(norm);
+        }
+      }
       const added = [];
-      for (const raw of body.split(/[,\s]+/).filter(Boolean)) {
-        const norm = normalizePhoneWithCountry(raw);
-        if (norm.length >= 9 && !config.admins.some((ex) => phonesMatch(ex, norm))) {
+      for (const norm of parsedPhones) {
+        if (!config.admins.some((ex) => phonesMatch(ex, norm))) {
           config.admins.push(norm);
           added.push(`+${norm}`);
         }
