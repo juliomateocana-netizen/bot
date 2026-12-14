@@ -112,15 +112,9 @@ function ensureGroupConfig(store, groupId, groupName = "") {
       enabled: true,
       brandName: groupName || group.name || "",
       admins: [],
-      paymentMethod: "bizum", // "bizum" | "redsys" | "both"
       bizumNumbers: [],
       commissionRate: 0.1,
-      redsys: {
-        merchantCode: "",
-        terminal: "001",
-        secretKey: "",
-        env: "prod"
-      },
+      welcomeMessage: "",
       licenseExpiresAt: null,
       licenseWarnedAt: null,
       addedAt: Date.now()
@@ -130,16 +124,11 @@ function ensureGroupConfig(store, groupId, groupName = "") {
   if (typeof cfg.enabled !== "boolean") cfg.enabled = true;
   if (typeof cfg.brandName !== "string") cfg.brandName = groupName || group.name || "";
   if (!Array.isArray(cfg.admins)) cfg.admins = [];
-  if (!["bizum", "redsys", "both"].includes(cfg.paymentMethod)) cfg.paymentMethod = "bizum";
   if (!Array.isArray(cfg.bizumNumbers)) cfg.bizumNumbers = [];
   if (typeof cfg.commissionRate !== "number" || cfg.commissionRate < 0 || cfg.commissionRate > 0.5) {
     cfg.commissionRate = 0.1;
   }
-  if (!cfg.redsys || typeof cfg.redsys !== "object") {
-    cfg.redsys = { merchantCode: "", terminal: "001", secretKey: "", env: "prod" };
-  }
-  if (!cfg.redsys.terminal) cfg.redsys.terminal = "001";
-  if (!cfg.redsys.env) cfg.redsys.env = "prod";
+  if (typeof cfg.welcomeMessage !== "string") cfg.welcomeMessage = "";
   if (cfg.licenseExpiresAt === undefined) cfg.licenseExpiresAt = null;
   if (cfg.licenseWarnedAt === undefined) cfg.licenseWarnedAt = null;
   return cfg;

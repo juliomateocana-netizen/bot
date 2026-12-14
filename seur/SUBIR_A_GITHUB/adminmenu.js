@@ -1,13 +1,14 @@
 /**
- * Native WhatsApp Interactive Quick Reply Buttons Menu (Baileys v7 nativeFlowMessage)
- * for Super Admin (694311723) in private WhatsApp chat.
- * IMPORTANT: Uses PURE `quick_reply` buttons only (max 10 per message, NEVER mixed with
- * single_select/cta) so WhatsApp Web & Mobile always render them without dropping.
+ * 1-Click Self-Replacing Poll Admin Menu for Super Admin (694311723) in private WhatsApp chat.
+ * Uses native WhatsApp single-select Polls (100% delivered on WhatsApp Business & Baileys v7)
+ * and automatically deletes the previous poll message whenever you tap an option,
+ * so only ONE clean active poll menu stays in the chat.
  */
 function createAdminMenuController({
   store,
   saveStore,
   sendText,
+  sendPrivatePoll,
   formatDate,
   formatParty,
   isRedsysConfigured,
@@ -35,7 +36,8 @@ function createAdminMenuController({
   ensureGroup,
   getGroupBrandName
 }) {
-  const lastMenuKeyByChat = new Map(); // chatJid -> WAMessageKey (deletes previous menu)
+  const menuPolls = new Map(); // pollId -> { chatJid, items }
+  const activeMsgKeysByChat = new Map(); // chatJid -> [WAMessageKey, ...] (deleted on next transition)
   const textPrompts = new Map(); // chatJid -> { action, groupId, index, data, createdAt }
   const PROMPT_TTL_MS = 10 * 60 * 1000;
 
@@ -57,51 +59,50 @@ function createAdminMenuController({
     return p;
   }
 
-  async function sendQuickReplyCard(chatJid, { body, footer = "Panel Admin · 694311723", buttons }) {
+  async function deletePreviousMenuMessages(chatJid) {
     const sock = getSock();
-    if (!sock || !chatJid) return null;
-
-    // Delete previous menu message so chat stays clean with 1 active menu
-    const prevKey = lastMenuKeyByChat.get(chatJid);
-    if (prevKey) {
+    const keys = activeMsgKeysByChat.get(chatJid);
+    if (!sock || !Array.isArray(keys) || keys.length === 0) return;
+    activeMsgKeysByChat.delete(chatJid);
+    for (const key of keys) {
       try {
-        await sock.sendMessage(chatJid, { delete: prevKey });
+        await sock.sendMessage(chatJid, { delete: key });
       } catch (_) {}
-      lastMenuKeyByChat.delete(chatJid);
+    }
+  }
+
+  function trackMenuMessage(chatJid, sentMsg) {
+    if (!sentMsg || !sentMsg.key) return;
+    const list = activeMsgKeysByChat.get(chatJid) || [];
+    list.push(sentMsg.key);
+    activeMsgKeysByChat.set(chatJid, list);
+  }
+
+  async function sendMenuPoll(chatJid, title, items, headerText = "") {
+    await deletePreviousMenuMessages(chatJid);
+
+    if (headerText) {
+      const sentInfo = await sendText(chatJid, headerText);
+      trackMenuMessage(chatJid, sentInfo);
     }
 
-    // Enforce WhatsApp grouping constraint: pure quick_reply only, max 10 buttons
-    const cleanButtons = (buttons || [])
-      .slice(0, 10)
-      .map((b) => ({
-        type: "quick_reply",
-        id: String(b.id),
-        text: String(b.text).slice(0, 24)
-      }));
+    const capped = items.slice(0, 12);
+    const labels = capped.map((it) => it.label);
+    const pollMsg = await sendPrivatePoll(chatJid, title, labels);
+    trackMenuMessage(chatJid, pollMsg);
 
-    try {
-      console.log(`[ADMIN MENU] Enviando ${cleanButtons.length} botones quick_reply a ${chatJid}`);
-      const sent = await sock.sendMessage(chatJid, {
-        interactive: {
-          body,
-          footer,
-          nativeFlow: {
-            buttons: cleanButtons
-          }
-        }
-      });
-      if (sent && sent.key) {
-        lastMenuKeyByChat.set(chatJid, sent.key);
+    if (pollMsg && pollMsg.key && pollMsg.key.id) {
+      menuPolls.set(pollMsg.key.id, { chatJid, items: capped });
+      if (menuPolls.size > 200) {
+        const firstKey = menuPolls.keys().next().value;
+        menuPolls.delete(firstKey);
       }
-      return sent;
-    } catch (err) {
-      console.error("[ADMIN MENU] Error enviando quick_reply:", err.message || err);
-      const fallback = await sendText(chatJid, body);
-      if (fallback && fallback.key) {
-        lastMenuKeyByChat.set(chatJid, fallback.key);
-      }
-      return fallback;
     }
+    return pollMsg;
+  }
+
+  async function sendPromptMessage(chatJid, text, cancelItem) {
+    await sendMenuPoll(chatJid, "✍️ Escribe tu respuesta o cancela:", [cancelItem], text);
   }
 
   async function showMainMenu(chatJid, notice = "") {
@@ -115,28 +116,21 @@ function createAdminMenuController({
       ].includes(e.status)
     ).length;
 
-    const body = [
-      notice ? `${notice}\n` : null,
-      `🎛️ *PANEL DE CONTROL*`,
-      `• Grupos activos: *${entries.filter((e) => e.config.enabled).length}/${entries.length}*`,
-      `• Compras pendientes: *${openCount}*`,
-      ``,
-      `Pulsa un botón:`
-    ].filter((x) => x !== null).join("\n");
-
-    await sendQuickReplyCard(chatJid, {
-      body,
-      buttons: [
-        { id: "m:groups", text: `📋 Grupos (${entries.length})` },
-        { id: "m:add_group", text: "➕ Añadir grupo" },
-        { id: "m:pending", text: `💳 Pendientes (${openCount})` },
-        { id: "m:sales", text: "💰 Ventas totales" },
-        { id: "m:search_ig", text: "🔎 Buscar usuario" },
-        { id: "m:search_id", text: "📄 Buscar compra" },
-        { id: "m:susp", text: "🚨 Sospechosos" },
-        { id: "m:verify_all", text: "✅ Verificar saludos" }
-      ]
-    });
+    await sendMenuPoll(
+      chatJid,
+      "🎛️ MENÚ ADMIN — Toca una opción:",
+      [
+        { id: "groups", label: `📋 Gestionar grupos (${entries.length})` },
+        { id: "add_group", label: "➕ Añadir bot a un grupo nuevo" },
+        { id: "pending_escrows", label: `💳 Compras pendientes (${openCount})` },
+        { id: "sales", label: "💰 Ver ventas totales" },
+        { id: "search_ig", label: "🔎 Buscar usuario / Instagram" },
+        { id: "search_id", label: "📄 Buscar compra por código" },
+        { id: "suspicious", label: "🚨 Ver sospechosos" },
+        { id: "verify_all", label: "✅ Verificar saludos pendientes" }
+      ],
+      notice
+    );
   }
 
   async function showGroupsMenu(chatJid, notice = "") {
@@ -147,72 +141,60 @@ function createAdminMenuController({
       return;
     }
 
-    const summaryLines = entries.slice(0, 8).map((e) => {
+    const items = entries.slice(0, 10).map((e) => {
       const st = e.config.enabled ? "🟢" : "🔴";
-      const lic = e.config.licenseExpiresAt ? ` · ⏳${formatDate(e.config.licenseExpiresAt)}` : "";
-      return `*#${e.index}* ${st} ${e.brandName} (${e.config.paymentMethod}${lic})`;
+      return {
+        id: "open_group",
+        groupId: e.groupId,
+        label: `#${e.index} ${st} ${e.brandName.slice(0, 38)}`
+      };
     });
+    items.push({ id: "add_group", label: "➕ Añadir grupo nuevo" });
+    items.push({ id: "main_menu", label: "⬅️ Volver al menú principal" });
 
-    const body = [
-      notice ? `${notice}\n` : null,
-      `📋 *TUS GRUPOS (${entries.length})*`,
-      ...summaryLines,
-      ``,
-      `Toca el grupo que quieres configurar:`
-    ].filter((x) => x !== null).join("\n");
-
-    const buttons = entries.slice(0, 8).map((e) => ({
-      id: `g:open:${e.index}`,
-      text: `${e.config.enabled ? "🟢" : "🔴"} #${e.index} ${e.brandName.slice(0, 14)}`
-    }));
-    buttons.push({ id: "m:add_group", text: "➕ Añadir grupo" });
-    buttons.push({ id: "m:main", text: "⬅️ Menú principal" });
-
-    await sendQuickReplyCard(chatJid, { body, buttons });
+    await sendMenuPoll(chatJid, "📋 Elige un grupo para configurar:", items, notice);
   }
 
-  async function showGroupDetailMenu(chatJid, groupIndex, notice = "") {
+  async function showGroupDetailMenu(chatJid, groupId, notice = "") {
     clearPrompt(chatJid);
-    const entry = getOrderedGroupEntries().find((e) => e.index === Number(groupIndex));
+    const entry = getOrderedGroupEntries().find((e) => e.groupId === groupId);
     if (!entry) {
-      await showGroupsMenu(chatJid, "❌ Ese grupo ya no existe.");
+      await showGroupsMenu(chatJid, "❌ Ese grupo ya no existe en el panel.");
       return;
     }
 
     const { index, config, brandName } = entry;
-    const bizums = config.bizumNumbers.length > 0 ? config.bizumNumbers.join(", ") : `${BIZUM_NUMBERS.join(", ")} (defecto)`;
+    const bizums = config.bizumNumbers.length > 0 ? config.bizumNumbers.join(", ") : `${BIZUM_NUMBERS.join(", ")} (por defecto)`;
     const admins = config.admins.length > 0 ? config.admins.map((a) => `+${a}`).join(", ") : "Solo tú";
-    const redsysStatus = isRedsysConfigured(config.redsys)
-      ? `🟢 FUC ${config.redsys.merchantCode} (${config.redsys.env})`
-      : "⚪ No";
     const licInfo = config.licenseExpiresAt ? `⏳ Hasta ${formatDate(config.licenseExpiresAt)}` : "♾️ Ilimitada";
+    const welcomeInfo = config.welcomeMessage ? "✅ Personalizada" : "Por defecto";
 
-    const body = [
+    const cardText = [
       notice ? `${notice}\n` : null,
       `🎛️ *GRUPO #${index} — ${brandName}*`,
-      `• Estado: ${config.enabled ? "🟢 Activo" : "🔴 Desactivado"}`,
-      `• Licencia: ${licInfo}`,
+      `• Estado: ${config.enabled ? "🟢 Activo" : "🔴 Desactivado"} · Licencia: ${licInfo}`,
       `• Admins locales: ${admins}`,
-      `• Pago: *${config.paymentMethod}* · Comisión: *${Math.round((config.commissionRate ?? 0.1) * 100)}%*`,
-      `• Bizums: ${bizums}`,
-      `• Redsys: ${redsysStatus}`
+      `• Comisión: *${Math.round((config.commissionRate ?? 0.1) * 100)}%* · Bienvenida: ${welcomeInfo}`,
+      `• Bizums: ${bizums}`
     ].filter((x) => x !== null).join("\n");
 
-    await sendQuickReplyCard(chatJid, {
-      body,
-      buttons: [
-        { id: `g:toggle:${index}`, text: config.enabled ? "🔴 Desactivar bot" : "🟢 Activar bot" },
-        { id: `g:licmenu:${index}`, text: "⏳ Licencia" },
-        { id: `g:brand:${index}`, text: "🏷️ Cambiar marca" },
-        { id: `g:adminsmenu:${index}`, text: "👮 Admins locales" },
-        { id: `g:bizum:${index}`, text: "📱 Bizums" },
-        { id: `g:redsys:${index}`, text: "🏦 Redsys" },
-        { id: `g:paymenu:${index}`, text: "💳 Método pago" },
-        { id: `g:feemenu:${index}`, text: "💶 Comisión %" },
-        { id: `g:leaveask:${index}`, text: "🚪 Sacar bot" },
-        { id: "m:groups", text: "⬅️ Grupos" }
-      ]
-    });
+    await sendMenuPoll(
+      chatJid,
+      `⚙️ Configurar #${index} ${brandName.slice(0, 30)}:`,
+      [
+        { id: "grp_toggle", groupId, label: config.enabled ? "🔴 Desactivar bot en este grupo" : "🟢 Activar bot en este grupo" },
+        { id: "grp_license", groupId, label: "⏳ Dar / renovar licencia (días)" },
+        { id: "grp_brand", groupId, label: "🏷️ Cambiar nombre / marca" },
+        { id: "grp_welcome", groupId, label: "💬 Bienvenida personalizada" },
+        { id: "grp_add_admin", groupId, label: "👮 Añadir admin local" },
+        { id: "grp_del_admin", groupId, label: "🚫 Quitar admin local" },
+        { id: "grp_bizum", groupId, label: "📱 Configurar números Bizum" },
+        { id: "grp_commission", groupId, label: "💶 Cambiar % comisión" },
+        { id: "grp_leave_confirm", groupId, label: "🚪 Sacar bot del grupo" },
+        { id: "groups", label: "⬅️ Volver a grupos" }
+      ],
+      cardText
+    );
   }
 
   async function showPendingEscrowsMenu(chatJid, notice = "") {
@@ -230,299 +212,294 @@ function createAdminMenuController({
       return;
     }
 
-    const lines = allOpen.slice(0, 9).map((e) =>
-      `• *${e.id}* — ${e.pricing ? e.pricing.totalEur.toFixed(2) + " €" : "-"} · ${formatParty(e.buyer)}`
-    );
+    const items = allOpen.slice(0, 11).map((e) => {
+      const total = e.pricing ? `${e.pricing.totalEur.toFixed(2)} €` : "-";
+      const tag = e.status === ESCROW_STATUS.WAITING_ADMIN_CONFIRM ? "🔍" : "⏳";
+      return {
+        id: "confirm_escrow",
+        escrowId: e.id,
+        label: `✅ Confirmar ${e.id} ${tag} (${total} · ${formatParty(e.buyer).slice(0, 16)})`
+      };
+    });
+    items.push({ id: "main_menu", label: "⬅️ Volver al menú principal" });
 
-    const body = [
-      notice ? `${notice}\n` : null,
-      `💳 *COMPRAS PENDIENTES (${allOpen.length})*`,
-      ...lines,
-      ``,
-      `Pulsa una para confirmar y entregar el PDF:`
-    ].filter((x) => x !== null).join("\n");
-
-    const buttons = allOpen.slice(0, 9).map((e) => ({
-      id: `e:conf:${e.id}`,
-      text: `✅ Confirmar ${e.id}`
-    }));
-    buttons.push({ id: "m:main", text: "⬅️ Menú" });
-
-    await sendQuickReplyCard(chatJid, { body, buttons });
+    await sendMenuPoll(chatJid, "💳 Toca una compra para confirmar y entregar PDF:", items, notice);
   }
 
-  async function handleButtonClick(chatJid, buttonId) {
-    const id = String(buttonId || "").trim();
-    if (!id) return false;
-    const parts = id.split(":");
-    const scope = parts[0];
-    const action = parts[1];
+  async function handlePollVote(pollId, selectedIndex) {
+    if (!menuPolls.has(pollId)) return false;
+    const ctx = menuPolls.get(pollId);
+    menuPolls.delete(pollId);
 
-    if (scope === "m") {
-      if (action === "main") { await showMainMenu(chatJid); return true; }
-      if (action === "groups") { await showGroupsMenu(chatJid); return true; }
-      if (action === "pending") { await showPendingEscrowsMenu(chatJid); return true; }
-      if (action === "sales") { await showMainMenu(chatJid, formatSalesListText("")); return true; }
-      if (action === "add_group") {
-        setPrompt(chatJid, { action: "ADD_GROUP" });
-        await sendQuickReplyCard(chatJid, {
-          body: "🔗 *Añadir grupo nuevo*\nEnvía el enlace de invitación (`https://chat.whatsapp.com/...`).",
-          buttons: [{ id: "m:main", text: "❌ Cancelar" }]
-        });
-        return true;
-      }
-      if (action === "search_ig") {
-        setPrompt(chatJid, { action: "SEARCH_IG" });
-        await sendQuickReplyCard(chatJid, {
-          body: "🔎 *Buscar usuario / Instagram*\nEscribe el teléfono o nombre del usuario:",
-          buttons: [{ id: "m:main", text: "❌ Cancelar" }]
-        });
-        return true;
-      }
-      if (action === "search_id") {
-        setPrompt(chatJid, { action: "SEARCH_ID" });
-        await sendQuickReplyCard(chatJid, {
-          body: "📄 *Buscar compra por código*\nEscribe el código (ej: `CS-1` o `1`):",
-          buttons: [{ id: "m:main", text: "❌ Cancelar" }]
-        });
-        return true;
-      }
-      if (action === "susp") {
-        const groups = Object.entries(store.groups || {});
-        const text = groups.length === 0
-          ? "ℹ️ No hay grupos registrados."
-          : groups.map(([gId, g]) => `*${getGroupBrandName(store, gId, g.name)}*\n${buildSuspiciousText(gId, g.name || gId)}`).join("\n\n");
-        await showMainMenu(chatJid, text);
-        return true;
-      }
-      if (action === "verify_all") {
-        let total = 0;
-        const sock = getSock();
-        for (const groupId of Object.keys(store.groups || {})) {
-          const unlocked = unlockAllPendingGreetings(store, groupId);
-          total += unlocked.length;
-          if (sock && getBotStatus() === "ready") {
-            for (const item of unlocked) {
-              if (item.welcomeMsg && item.welcomeMsg.key) {
-                try {
-                  const mentionJid = item.welcomeMsg.mentionJid || (item.phone ? phoneToJid(item.phone) : item.lid);
-                  await sock.sendMessage(groupId, {
-                    text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
-                    mentions: mentionJid ? [mentionJid] : [],
-                    edit: item.welcomeMsg.key
-                  });
-                } catch (_) {}
-              }
-            }
-          }
-        }
-        saveStore(store);
-        await showMainMenu(chatJid, total > 0 ? `✅ Verificados *${total}* miembro(s) pendientes.` : "ℹ️ No había saludos pendientes.");
-        return true;
-      }
-      return false;
-    }
+    const chosen = ctx.items[selectedIndex];
+    if (!chosen) return true;
+    const chatJid = ctx.chatJid;
 
-    if (scope === "e" && action === "conf") {
-      const escrowId = parts[2];
-      const escrow = getEscrowById(store, escrowId);
-      if (!escrow) {
-        await showMainMenu(chatJid, `❌ No encontré la compra *${escrowId}*.`);
-        return true;
-      }
-      escrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
-      const ok = await confirmEscrowPayment(escrow, "");
-      await showMainMenu(chatJid, ok ? `✅ *${escrow.id}* confirmada y PDF entregado al comprador.` : `❌ No se pudo confirmar *${escrow.id}*.`);
+    if (chosen.id === "main_menu") { await showMainMenu(chatJid); return true; }
+    if (chosen.id === "groups") { await showGroupsMenu(chatJid); return true; }
+    if (chosen.id === "open_group") { await showGroupDetailMenu(chatJid, chosen.groupId); return true; }
+    if (chosen.id === "pending_escrows") { await showPendingEscrowsMenu(chatJid); return true; }
+
+    if (chosen.id === "add_group") {
+      setPrompt(chatJid, { action: "ADD_GROUP" });
+      await sendPromptMessage(
+        chatJid,
+        "🔗 *Añadir grupo nuevo*\nEnvía el enlace de invitación (`https://chat.whatsapp.com/...`).",
+        { id: "main_menu", label: "❌ Cancelar y volver al menú" }
+      );
       return true;
     }
 
-    if (scope === "g") {
-      const idx = Number(parts[2]);
-      const entry = getOrderedGroupEntries().find((e) => e.index === idx);
-      if (!entry) {
-        await showGroupsMenu(chatJid, "❌ Grupo no encontrado.");
-        return true;
+    if (chosen.id === "confirm_escrow") {
+      const escrow = getEscrowById(store, chosen.escrowId);
+      if (!escrow) {
+        await showMainMenu(chatJid, `❌ No encontré la compra *${chosen.escrowId}*.`);
+      } else {
+        escrow.status = ESCROW_STATUS.WAITING_ADMIN_CONFIRM;
+        const ok = await confirmEscrowPayment(escrow, "");
+        await showMainMenu(chatJid, ok ? `✅ *${escrow.id}* confirmada y PDF entregado al comprador.` : `❌ No se pudo confirmar *${escrow.id}*.`);
       }
-      const { groupId, config, brandName } = entry;
-
-      if (action === "open") { await showGroupDetailMenu(chatJid, idx); return true; }
-      if (action === "toggle") {
-        config.enabled = !config.enabled;
-        saveStore(store, { immediate: true });
-        await showGroupDetailMenu(chatJid, idx, config.enabled ? `🟢 Bot activado en *${brandName}*.` : `🔴 Bot desactivado en *${brandName}*.`);
-        return true;
-      }
-      if (action === "licmenu") {
-        await sendQuickReplyCard(chatJid, {
-          body: `⏳ *Licencia para ${brandName}*\nElige cuántos días añadir:`,
-          buttons: [
-            { id: `g:setlic:${idx}:15`, text: "⏳ +15 días" },
-            { id: `g:setlic:${idx}:30`, text: "⏳ +30 días" },
-            { id: `g:setlic:${idx}:90`, text: "⏳ +90 días" },
-            { id: `g:setlic:${idx}:0`, text: "♾️ Ilimitada" },
-            { id: `g:open:${idx}`, text: "⬅️ Volver" }
-          ]
-        });
-        return true;
-      }
-      if (action === "setlic") {
-        const days = Number(parts[3]);
-        if (days === 0) {
-          config.licenseExpiresAt = null;
-          config.licenseWarnedAt = null;
-          config.enabled = true;
-          saveStore(store, { immediate: true });
-          await showGroupDetailMenu(chatJid, idx, `♾️ Licencia de *${brandName}* puesta como ilimitada.`);
-        } else {
-          const baseTs = config.licenseExpiresAt && config.licenseExpiresAt > Date.now() ? config.licenseExpiresAt : Date.now();
-          config.licenseExpiresAt = baseTs + days * 24 * 60 * 60 * 1000;
-          config.licenseWarnedAt = null;
-          config.enabled = true;
-          saveStore(store, { immediate: true });
-          await showGroupDetailMenu(chatJid, idx, `⏳ Licencia activa hasta *${formatDate(config.licenseExpiresAt)}*.`);
-        }
-        return true;
-      }
-      if (action === "brand") {
-        setPrompt(chatJid, { action: "SET_BRAND", groupId, index: idx });
-        await sendQuickReplyCard(chatJid, {
-          body: `🏷️ *Cambiar marca de ${brandName}*\nEscribe el nuevo nombre que usará el bot en este grupo:`,
-          buttons: [{ id: `g:open:${idx}`, text: "❌ Cancelar" }]
-        });
-        return true;
-      }
-      if (action === "adminsmenu") {
-        const admins = config.admins || [];
-        const buttons = [{ id: `g:addadmin:${idx}`, text: "➕ Añadir admin" }];
-        for (const p of admins.slice(0, 8)) {
-          buttons.push({ id: `g:rmadmin:${idx}:${p}`, text: `🚫 Quitar +${p.slice(-9)}` });
-        }
-        buttons.push({ id: `g:open:${idx}`, text: "⬅️ Volver" });
-        await sendQuickReplyCard(chatJid, {
-          body: `👮 *Admins locales de ${brandName}*\n${admins.length > 0 ? admins.map((a) => `• +${a}`).join("\n") : "_Ninguno aún (solo tú)_"}`,
-          buttons
-        });
-        return true;
-      }
-      if (action === "addadmin") {
-        setPrompt(chatJid, { action: "ADD_ADMIN", groupId, index: idx });
-        await sendQuickReplyCard(chatJid, {
-          body: `👮 *Añadir admin local en ${brandName}*\nEscribe el teléfono (o varios separados por coma):`,
-          buttons: [{ id: `g:open:${idx}`, text: "❌ Cancelar" }]
-        });
-        return true;
-      }
-      if (action === "rmadmin") {
-        const phone = parts[3];
-        config.admins = config.admins.filter((a) => !phonesMatch(a, phone));
-        saveStore(store, { immediate: true });
-        await showGroupDetailMenu(chatJid, idx, `✅ Admin +${phone} eliminado.`);
-        return true;
-      }
-      if (action === "bizum") {
-        setPrompt(chatJid, { action: "SET_BIZUM", groupId, index: idx });
-        await sendQuickReplyCard(chatJid, {
-          body: `📱 *Configurar Bizums de ${brandName}*\nEscribe los números separados por coma (ej: \`612 345 678, 699 888 777\`):`,
-          buttons: [{ id: `g:open:${idx}`, text: "❌ Cancelar" }]
-        });
-        return true;
-      }
-      if (action === "redsys") {
-        setPrompt(chatJid, { action: "REDSYS_FUC", groupId, index: idx, data: {} });
-        await sendQuickReplyCard(chatJid, {
-          body: `🏦 *Configurar Redsys para ${brandName} (Paso 1/4)*\nEscribe el *FUC / Código de Comercio* (9 dígitos):`,
-          buttons: [{ id: `g:open:${idx}`, text: "❌ Cancelar" }]
-        });
-        return true;
-      }
-      if (action === "redsysenv") {
-        const env = parts[3] === "test" ? "test" : "prod";
-        const p = getActivePrompt(chatJid);
-        if (!p || !p.data || !p.data.secretKey) {
-          await showGroupDetailMenu(chatJid, idx, "⚠️ Sesión de Redsys caducada, inténtalo de nuevo.");
-          return true;
-        }
-        clearPrompt(chatJid);
-        config.redsys = {
-          merchantCode: p.data.merchantCode,
-          terminal: String(p.data.terminal || "001").padStart(3, "0"),
-          secretKey: encryptSecret(p.data.secretKey, secretSeed),
-          env
-        };
-        config.paymentMethod = "redsys";
-        saveStore(store, { immediate: true });
-        await showGroupDetailMenu(chatJid, idx, `🏦 Redsys guardado (${env}, clave cifrada AES-256).`);
-        return true;
-      }
-      if (action === "paymenu") {
-        await sendQuickReplyCard(chatJid, {
-          body: `💳 *Método de pago para ${brandName}*`,
-          buttons: [
-            { id: `g:setpay:${idx}:bizum`, text: "📱 Solo Bizum" },
-            { id: `g:setpay:${idx}:redsys`, text: "🏦 Solo Redsys" },
-            { id: `g:setpay:${idx}:both`, text: "📱+🏦 Ambos" },
-            { id: `g:open:${idx}`, text: "⬅️ Volver" }
-          ]
-        });
-        return true;
-      }
-      if (action === "setpay") {
-        const mode = parts[3];
-        if ((mode === "redsys" || mode === "both") && !isRedsysConfigured(config.redsys)) {
-          await showGroupDetailMenu(chatJid, idx, "⚠️ Primero configura la pasarela Redsys en este grupo.");
-        } else {
-          config.paymentMethod = mode;
-          saveStore(store, { immediate: true });
-          await showGroupDetailMenu(chatJid, idx, `💳 Método de pago cambiado a *${mode}*.`);
-        }
-        return true;
-      }
-      if (action === "feemenu") {
-        await sendQuickReplyCard(chatJid, {
-          body: `💶 *Comisión para ${brandName}*`,
-          buttons: [
-            { id: `g:setfee:${idx}:5`, text: "5%" },
-            { id: `g:setfee:${idx}:10`, text: "10%" },
-            { id: `g:setfee:${idx}:15`, text: "15%" },
-            { id: `g:setfee:${idx}:20`, text: "20%" },
-            { id: `g:open:${idx}`, text: "⬅️ Volver" }
-          ]
-        });
-        return true;
-      }
-      if (action === "setfee") {
-        const pct = Number(parts[3]);
-        config.commissionRate = pct / 100;
-        saveStore(store, { immediate: true });
-        await showGroupDetailMenu(chatJid, idx, `💶 Comisión cambiada al *${pct}%*.`);
-        return true;
-      }
-      if (action === "leaveask") {
-        await sendQuickReplyCard(chatJid, {
-          body: `⚠️ *¿Seguro que quieres sacar al bot de ${brandName}?*`,
-          buttons: [
-            { id: `g:leaveyes:${idx}`, text: "🚪 Sí, sacar bot" },
-            { id: `g:open:${idx}`, text: "❌ Cancelar" }
-          ]
-        });
-        return true;
-      }
-      if (action === "leaveyes") {
-        const sock = getSock();
-        if (sock && getBotStatus() === "ready") {
-          try { await sock.groupLeave(groupId); } catch (_) {}
-        }
-        delete store.groups[groupId];
-        saveStore(store, { immediate: true });
-        await showGroupsMenu(chatJid, `🚪 Bot sacado de *${brandName}*.`);
-        return true;
-      }
+      return true;
     }
 
-    return false;
+    if (chosen.id === "sales") {
+      await showMainMenu(chatJid, formatSalesListText(""));
+      return true;
+    }
+
+    if (chosen.id === "search_ig") {
+      setPrompt(chatJid, { action: "SEARCH_IG" });
+      await sendPromptMessage(
+        chatJid,
+        "🔎 *Buscar usuario / Instagram*\nEscribe el teléfono o nombre del usuario:",
+        { id: "main_menu", label: "❌ Cancelar" }
+      );
+      return true;
+    }
+
+    if (chosen.id === "search_id") {
+      setPrompt(chatJid, { action: "SEARCH_ID" });
+      await sendPromptMessage(
+        chatJid,
+        "📄 *Buscar compra por código*\nEscribe el código (ej: `CS-1` o `1`):",
+        { id: "main_menu", label: "❌ Cancelar" }
+      );
+      return true;
+    }
+
+    if (chosen.id === "suspicious") {
+      const groups = Object.entries(store.groups || {});
+      const text = groups.length === 0
+        ? "ℹ️ No hay grupos registrados."
+        : groups.map(([gId, g]) => `*${getGroupBrandName(store, gId, g.name)}*\n${buildSuspiciousText(gId, g.name || gId)}`).join("\n\n");
+      await showMainMenu(chatJid, text);
+      return true;
+    }
+
+    if (chosen.id === "verify_all") {
+      let total = 0;
+      const sock = getSock();
+      for (const groupId of Object.keys(store.groups || {})) {
+        const unlocked = unlockAllPendingGreetings(store, groupId);
+        total += unlocked.length;
+        if (sock && getBotStatus() === "ready") {
+          for (const item of unlocked) {
+            if (item.welcomeMsg && item.welcomeMsg.key) {
+              try {
+                const mentionJid = item.welcomeMsg.mentionJid || (item.phone ? phoneToJid(item.phone) : item.lid);
+                await sock.sendMessage(groupId, {
+                  text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
+                  mentions: mentionJid ? [mentionJid] : [],
+                  edit: item.welcomeMsg.key
+                });
+              } catch (_) {}
+            }
+          }
+        }
+      }
+      saveStore(store);
+      await showMainMenu(chatJid, total > 0 ? `✅ Verificados *${total}* miembro(s) pendientes.` : "ℹ️ No había saludos pendientes.");
+      return true;
+    }
+
+    // Group-specific actions
+    const entry = chosen.groupId ? getOrderedGroupEntries().find((e) => e.groupId === chosen.groupId) : null;
+    if (!entry) {
+      await showGroupsMenu(chatJid);
+      return true;
+    }
+    const { groupId, config, brandName } = entry;
+
+    if (chosen.id === "grp_toggle") {
+      config.enabled = !config.enabled;
+      saveStore(store, { immediate: true });
+      await showGroupDetailMenu(chatJid, groupId, config.enabled ? `🟢 Bot activado en *${brandName}*.` : `🔴 Bot desactivado en *${brandName}*.`);
+      return true;
+    }
+
+    if (chosen.id === "grp_license") {
+      await sendMenuPoll(chatJid, `⏳ Licencia para ${brandName.slice(0, 28)}:`, [
+        { id: "set_lic", groupId, days: 15, label: "⏳ +15 días" },
+        { id: "set_lic", groupId, days: 30, label: "⏳ +30 días (1 mes)" },
+        { id: "set_lic", groupId, days: 90, label: "⏳ +90 días (3 meses)" },
+        { id: "set_lic", groupId, days: 365, label: "⏳ +365 días (1 año)" },
+        { id: "set_lic", groupId, days: 0, label: "♾️ Licencia ilimitada" },
+        { id: "open_group", groupId, label: "⬅️ Volver al grupo" }
+      ]);
+      return true;
+    }
+
+    if (chosen.id === "set_lic") {
+      if (chosen.days === 0) {
+        config.licenseExpiresAt = null;
+        config.licenseWarnedAt = null;
+        config.enabled = true;
+        saveStore(store, { immediate: true });
+        await showGroupDetailMenu(chatJid, groupId, `♾️ Licencia de *${brandName}* puesta como ilimitada.`);
+      } else {
+        const baseTs = config.licenseExpiresAt && config.licenseExpiresAt > Date.now() ? config.licenseExpiresAt : Date.now();
+        config.licenseExpiresAt = baseTs + chosen.days * 24 * 60 * 60 * 1000;
+        config.licenseWarnedAt = null;
+        config.enabled = true;
+        saveStore(store, { immediate: true });
+        await showGroupDetailMenu(chatJid, groupId, `⏳ Licencia activa hasta *${formatDate(config.licenseExpiresAt)}*.`);
+      }
+      return true;
+    }
+
+    if (chosen.id === "grp_brand") {
+      setPrompt(chatJid, { action: "SET_BRAND", groupId });
+      await sendPromptMessage(chatJid, `🏷️ Escribe el *nuevo nombre / marca* para *${brandName}*:`, { id: "open_group", groupId, label: "❌ Cancelar" });
+      return true;
+    }
+
+    if (chosen.id === "grp_welcome") {
+      setPrompt(chatJid, { action: "SET_WELCOME", groupId });
+      await sendPromptMessage(
+        chatJid,
+        `💬 Escribe el *mensaje de bienvenida* para *${brandName}* (usa \`@user\` donde quieras mencionar al nuevo miembro, o escribe \`defecto\` para volver al mensaje normal):`,
+        { id: "open_group", groupId, label: "❌ Cancelar" }
+      );
+      return true;
+    }
+
+    if (chosen.id === "grp_add_admin") {
+      setPrompt(chatJid, { action: "ADD_ADMIN", groupId });
+      await sendPromptMessage(chatJid, `👮 Escribe el *teléfono* para dar permisos de admin SOLO en *${brandName}* (varios separados por coma):`, { id: "open_group", groupId, label: "❌ Cancelar" });
+      return true;
+    }
+
+    if (chosen.id === "grp_del_admin") {
+      if (!config.admins || config.admins.length === 0) {
+        await showGroupDetailMenu(chatJid, groupId, "ℹ️ Este grupo no tiene admins locales.");
+        return true;
+      }
+      const items = config.admins.slice(0, 11).map((phone) => ({
+        id: "del_admin_phone",
+        groupId,
+        phone,
+        label: `🚫 Quitar +${phone}`
+      }));
+      items.push({ id: "open_group", groupId, label: "⬅️ Volver al grupo" });
+      await sendMenuPoll(chatJid, `🚫 ¿Qué admin quitar de ${brandName.slice(0, 26)}?`, items);
+      return true;
+    }
+
+    if (chosen.id === "del_admin_phone") {
+      config.admins = config.admins.filter((a) => !phonesMatch(a, chosen.phone));
+      saveStore(store, { immediate: true });
+      await showGroupDetailMenu(chatJid, groupId, `✅ Admin +${chosen.phone} eliminado.`);
+      return true;
+    }
+
+    if (chosen.id === "grp_bizum") {
+      setPrompt(chatJid, { action: "SET_BIZUM", groupId });
+      await sendPromptMessage(chatJid, `📱 Escribe los *números Bizum* para *${brandName}* (ej: \`612 345 678, 699 888 777\`):`, { id: "open_group", groupId, label: "❌ Cancelar" });
+      return true;
+    }
+
+    if (chosen.id === "grp_redsys") {
+      setPrompt(chatJid, { action: "REDSYS_FUC", groupId, data: {} });
+      await sendPromptMessage(chatJid, `🏦 *Redsys ${brandName} (Paso 1/4)*\nEscribe el *FUC / Código de Comercio* (9 dígitos):`, { id: "open_group", groupId, label: "❌ Cancelar" });
+      return true;
+    }
+
+    if (chosen.id === "set_redsys_env") {
+      const d = chosen.redsysData || {};
+      config.redsys = {
+        merchantCode: d.merchantCode,
+        terminal: String(d.terminal || "001").padStart(3, "0"),
+        secretKey: encryptSecret(d.secretKey, secretSeed),
+        env: chosen.env
+      };
+      config.paymentMethod = "redsys";
+      saveStore(store, { immediate: true });
+      await showGroupDetailMenu(chatJid, groupId, `🏦 Redsys guardado (${chosen.env}, clave cifrada AES-256).`);
+      return true;
+    }
+
+    if (chosen.id === "grp_paymethod") {
+      await sendMenuPoll(chatJid, `💳 Método de pago para ${brandName.slice(0, 28)}:`, [
+        { id: "set_pay", groupId, mode: "bizum", label: "📱 Solo Bizum" },
+        { id: "set_pay", groupId, mode: "redsys", label: "🏦 Solo Redsys (tarjeta)" },
+        { id: "set_pay", groupId, mode: "both", label: "📱+🏦 Ambos (Bizum + Redsys)" },
+        { id: "open_group", groupId, label: "⬅️ Volver al grupo" }
+      ]);
+      return true;
+    }
+
+    if (chosen.id === "set_pay") {
+      if ((chosen.mode === "redsys" || chosen.mode === "both") && !isRedsysConfigured(config.redsys)) {
+        await showGroupDetailMenu(chatJid, groupId, "⚠️ Primero configura la pasarela Redsys en este grupo.");
+      } else {
+        config.paymentMethod = chosen.mode;
+        saveStore(store, { immediate: true });
+        await showGroupDetailMenu(chatJid, groupId, `💳 Método cambiado a *${chosen.mode}*.`);
+      }
+      return true;
+    }
+
+    if (chosen.id === "grp_commission") {
+      await sendMenuPoll(chatJid, `💶 Comisión de gestión para ${brandName.slice(0, 28)}:`, [
+        { id: "set_comm", groupId, rate: 0.05, label: "5%" },
+        { id: "set_comm", groupId, rate: 0.1, label: "10% (estándar)" },
+        { id: "set_comm", groupId, rate: 0.15, label: "15%" },
+        { id: "set_comm", groupId, rate: 0.2, label: "20%" },
+        { id: "open_group", groupId, label: "⬅️ Volver al grupo" }
+      ]);
+      return true;
+    }
+
+    if (chosen.id === "set_comm") {
+      config.commissionRate = chosen.rate;
+      saveStore(store, { immediate: true });
+      await showGroupDetailMenu(chatJid, groupId, `💶 Comisión cambiada al *${Math.round(chosen.rate * 100)}%*.`);
+      return true;
+    }
+
+    if (chosen.id === "grp_leave_confirm") {
+      await sendMenuPoll(chatJid, `⚠️ ¿Seguro que quieres sacar el bot de ${brandName.slice(0, 26)}?`, [
+        { id: "grp_leave_yes", groupId, label: "🚪 Sí, sacar bot y eliminar grupo" },
+        { id: "open_group", groupId, label: "❌ Cancelar" }
+      ]);
+      return true;
+    }
+
+    if (chosen.id === "grp_leave_yes") {
+      const sock = getSock();
+      if (sock && getBotStatus() === "ready") {
+        try { await sock.groupLeave(groupId); } catch (_) {}
+      }
+      delete store.groups[groupId];
+      saveStore(store, { immediate: true });
+      await showGroupsMenu(chatJid, `🚪 Bot sacado de *${brandName}*.`);
+      return true;
+    }
+
+    return true;
   }
 
-  async function handlePollVote() {
+  async function handleButtonClick() {
     return false;
   }
 
@@ -531,7 +508,7 @@ function createAdminMenuController({
     if (!body) return false;
     const lower = body.toLowerCase();
 
-    if (["menu", "menú", "panel", "admin", "inicio", "botones", "!menu", "!panel"].includes(lower)) {
+    if (["menu", "menú", "panel", "admin", "inicio", "botones", "!menu", "!panel", "0"].includes(lower)) {
       await showMainMenu(chatJid);
       return true;
     }
@@ -541,7 +518,7 @@ function createAdminMenuController({
 
     if (lower === "cancelar" || lower === "!cancelar") {
       clearPrompt(chatJid);
-      if (p.index) await showGroupDetailMenu(chatJid, p.index, "❌ Cancelado.");
+      if (p.groupId) await showGroupDetailMenu(chatJid, p.groupId, "❌ Cancelado.");
       else await showMainMenu(chatJid, "❌ Cancelado.");
       return true;
     }
@@ -550,10 +527,7 @@ function createAdminMenuController({
       const codeMatch = body.match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/i);
       const inviteCode = codeMatch ? codeMatch[1] : (!body.includes(" ") && body.length >= 15 ? body : "");
       if (!inviteCode) {
-        await sendQuickReplyCard(chatJid, {
-          body: "❗ Enlace inválido. Pega `https://chat.whatsapp.com/...`",
-          buttons: [{ id: "m:main", text: "❌ Cancelar" }]
-        });
+        await sendPromptMessage(chatJid, "❗ Enlace inválido. Pega `https://chat.whatsapp.com/...`", { id: "main_menu", label: "❌ Cancelar" });
         return true;
       }
       clearPrompt(chatJid);
@@ -566,9 +540,7 @@ function createAdminMenuController({
         g.config.enabled = true;
         g.config.brandName = joinedName;
         saveStore(store, { immediate: true });
-        const newEntry = getOrderedGroupEntries().find((e) => e.groupId === joinedGroupId);
-        if (newEntry) await showGroupDetailMenu(chatJid, newEntry.index, `✅ Bot unido a *${joinedName}*.`);
-        else await showGroupsMenu(chatJid, `✅ Bot unido a *${joinedName}*.`);
+        await showGroupDetailMenu(chatJid, joinedGroupId, `✅ Bot unido a *${joinedName}*.`);
       } catch (err) {
         await showMainMenu(chatJid, `❌ No pude unirme: ${err.message || err}`);
       }
@@ -600,13 +572,25 @@ function createAdminMenuController({
       await showGroupsMenu(chatJid);
       return true;
     }
-    const { index, config, brandName } = entry;
+    const { groupId, config, brandName } = entry;
 
     if (p.action === "SET_BRAND") {
       clearPrompt(chatJid);
       config.brandName = body;
       saveStore(store, { immediate: true });
-      await showGroupDetailMenu(chatJid, index, `🏷️ Marca cambiada a *${body}*.`);
+      await showGroupDetailMenu(chatJid, groupId, `🏷️ Marca cambiada a *${body}*.`);
+      return true;
+    }
+
+    if (p.action === "SET_WELCOME") {
+      clearPrompt(chatJid);
+      config.welcomeMessage = lower === "defecto" || lower === "default" ? "" : body;
+      saveStore(store, { immediate: true });
+      await showGroupDetailMenu(
+        chatJid,
+        groupId,
+        config.welcomeMessage ? `💬 Bienvenida personalizada guardada.` : `💬 Bienvenida restablecida por defecto.`
+      );
       return true;
     }
 
@@ -621,7 +605,7 @@ function createAdminMenuController({
         }
       }
       saveStore(store, { immediate: true });
-      await showGroupDetailMenu(chatJid, index, added.length > 0 ? `👮 Añadido(s): ${added.join(", ")}` : "ℹ️ Sin cambios.");
+      await showGroupDetailMenu(chatJid, groupId, added.length > 0 ? `👮 Añadido(s): ${added.join(", ")}` : "ℹ️ Sin cambios.");
       return true;
     }
 
@@ -631,45 +615,34 @@ function createAdminMenuController({
       config.bizumNumbers = nums;
       if (config.paymentMethod !== "both") config.paymentMethod = "bizum";
       saveStore(store, { immediate: true });
-      await showGroupDetailMenu(chatJid, index, `📱 Bizums guardados: ${nums.join(", ")}`);
+      await showGroupDetailMenu(chatJid, groupId, `📱 Bizums guardados: ${nums.join(", ")}`);
       return true;
     }
 
     if (p.action === "REDSYS_FUC") {
-      setPrompt(chatJid, { action: "REDSYS_TERMINAL", groupId: entry.groupId, index, data: { merchantCode: body.trim() } });
-      await sendQuickReplyCard(chatJid, {
-        body: `🏦 *Redsys ${brandName} (Paso 2/4)*\nEscribe el *Terminal* (ej: \`001\`):`,
-        buttons: [{ id: `g:open:${index}`, text: "❌ Cancelar" }]
-      });
+      setPrompt(chatJid, { action: "REDSYS_TERMINAL", groupId, data: { merchantCode: body.trim() } });
+      await sendPromptMessage(chatJid, `🏦 *Redsys ${brandName} (Paso 2/4)*\nEscribe el *Terminal* (ej: \`001\`):`, { id: "open_group", groupId, label: "❌ Cancelar" });
       return true;
     }
 
     if (p.action === "REDSYS_TERMINAL") {
-      setPrompt(chatJid, { action: "REDSYS_KEY", groupId: entry.groupId, index, data: { ...p.data, terminal: body.trim() } });
-      await sendQuickReplyCard(chatJid, {
-        body: `🏦 *Redsys ${brandName} (Paso 3/4)*\nEscribe la *Clave Secreta SHA-256 en Base64*:`,
-        buttons: [{ id: `g:open:${index}`, text: "❌ Cancelar" }]
-      });
+      setPrompt(chatJid, { action: "REDSYS_KEY", groupId, data: { ...p.data, terminal: body.trim() } });
+      await sendPromptMessage(chatJid, `🏦 *Redsys ${brandName} (Paso 3/4)*\nEscribe la *Clave Secreta SHA-256 en Base64*:`, { id: "open_group", groupId, label: "❌ Cancelar" });
       return true;
     }
 
     if (p.action === "REDSYS_KEY") {
       if (Buffer.from(body.trim(), "base64").length !== 24) {
-        await sendQuickReplyCard(chatJid, {
-          body: "❌ Clave Base64 inválida (debe decodificar a 24 bytes). Envíala de nuevo:",
-          buttons: [{ id: `g:open:${index}`, text: "❌ Cancelar" }]
-        });
+        await sendPromptMessage(chatJid, "❌ Clave Base64 inválida (debe decodificar a 24 bytes). Envíala de nuevo:", { id: "open_group", groupId, label: "❌ Cancelar" });
         return true;
       }
-      setPrompt(chatJid, { action: "REDSYS_ENV_WAIT", groupId: entry.groupId, index, data: { ...p.data, secretKey: body.trim() } });
-      await sendQuickReplyCard(chatJid, {
-        body: `🏦 *Redsys ${brandName} (Paso 4/4)*\nElige el entorno:`,
-        buttons: [
-          { id: `g:redsysenv:${index}:prod`, text: "🟢 Producción (real)" },
-          { id: `g:redsysenv:${index}:test`, text: "🧪 Pruebas (test)" },
-          { id: `g:open:${index}`, text: "❌ Cancelar" }
-        ]
-      });
+      const redsysData = { ...p.data, secretKey: body.trim() };
+      clearPrompt(chatJid);
+      await sendMenuPoll(chatJid, `🏦 Redsys ${brandName.slice(0, 24)} (Paso 4/4):`, [
+        { id: "set_redsys_env", groupId, env: "prod", redsysData, label: "🟢 Producción (pagos reales)" },
+        { id: "set_redsys_env", groupId, env: "test", redsysData, label: "🧪 Pruebas (entorno test)" },
+        { id: "open_group", groupId, label: "❌ Cancelar" }
+      ]);
       return true;
     }
 

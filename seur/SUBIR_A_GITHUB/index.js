@@ -93,18 +93,13 @@ const {
 } = require("./matchmaker");
 const { createTelegramBridge } = require("./telegram");
 const {
-  isRedsysConfigured,
-  buildRedsysPaymentPayload,
-  decodeRedsysParameters,
-  verifyRedsysNotification
-} = require("./redsys");
-const {
   encryptSecret,
   decryptSecret,
   escapeHtmlSafe,
   createSecurityGuard
 } = require("./security");
 const { createAdminMenuController } = require("./adminmenu");
+const { createWebAdminHandler } = require("./webadmin");
 
 const GROUP_NAME_FILTER = (process.env.GROUP_NAME || "").trim().toLowerCase();
 const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS || 3) * 1000;
@@ -115,6 +110,7 @@ const ESCROW_ADMIN_PHONE = cleanPhone(process.env.ESCROW_ADMIN_PHONE || "3469431
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const TELEGRAM_ADMIN_USERNAME = (process.env.TELEGRAM_ADMIN_USERNAME || "nebyzzz").trim();
 const TELEGRAM_ADMIN_CHAT_ID = (process.env.TELEGRAM_ADMIN_CHAT_ID || "").trim();
+const ADMIN_WEB_PASSWORD = (process.env.ADMIN_WEB_PASSWORD || "").trim();
 const SECRET_ENCRYPTION_SEED = (
   process.env.ENCRYPTION_KEY ||
   `${TELEGRAM_BOT_TOKEN}:${ESCROW_ADMIN_PHONE}` ||
@@ -169,6 +165,7 @@ const MATCH_DM_COOLDOWN_MS = 2 * 60 * 1000;
 const GREETING_REMIND_COOLDOWN_MS = 60 * 1000;
 const banPolls = new Map(); // pollId -> { groupId, groupName, target }
 const ratingPolls = new Map(); // pollId -> { escrowId, seller, buyer, groupName }
+const pendingDisputes = new Map(); // buyerKey -> { escrowId, groupId, groupName, seller, buyer, createdAt }
 const pollMessageStore = new Map(); // pollId -> WAMessage.message
 const pendingCompraWizards = []; // [{ step, groupId, groupName, buyer, seller, quantity, createdAt }]
 const COMPRA_WIZARD_TTL_MS = 15 * 60 * 1000;
@@ -199,6 +196,12 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url || "/", `http://localhost:${PORT}`);
   const urlPath = parsedUrl.pathname;
 
+  // Mobile-only encrypted Admin Web Panel (/admin)
+  if (urlPath.startsWith("/admin")) {
+    await webAdminHandler.handleRequest(req, res, parsedUrl);
+    return;
+  }
+
   if (urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(
@@ -211,165 +214,6 @@ const server = http.createServer(async (req, res) => {
         telegramLinked: Boolean(TELEGRAM_ADMIN_CHAT_ID || (store && store.telegramAdminChatId))
       })
     );
-    return;
-  }
-
-  // Redsys payment launch page: /redsys-pay/CS-1 -> auto-submits signed HMAC_SHA256_V1 form to Redsys
-  if (urlPath.startsWith("/redsys-pay/")) {
-    const escrowId = decodeURIComponent(urlPath.slice(12)).trim().toUpperCase();
-    const escrow = getEscrowById(store, escrowId);
-    const groupCfg = escrow && escrow.sourceGroupId ? ensureGroupConfig(store, escrow.sourceGroupId, escrow.sourceGroupName) : null;
-    const brandName = escrow ? getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName || BOT_NAME) : BOT_NAME;
-
-    if (
-      !escrow ||
-      ![ESCROW_STATUS.TICKET_RECEIVED, ESCROW_STATUS.WAITING_PROOF].includes(escrow.status) ||
-      !groupCfg ||
-      !isRedsysConfigured(groupCfg.redsys)
-    ) {
-      res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(
-        `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${brandName}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h2>❌ Este enlace de pago Redsys ya no está activo o ya fue completado.</h2></body></html>`
-      );
-      return;
-    }
-
-    try {
-      const decryptedRedsys = {
-        ...groupCfg.redsys,
-        secretKey: decryptSecret(groupCfg.redsys.secretKey, SECRET_ENCRYPTION_SEED)
-      };
-      const payload = buildRedsysPaymentPayload({
-        escrow,
-        redsysCfg: decryptedRedsys,
-        baseUrl: getPublicBaseUrl(),
-        brandName
-      });
-      escrow.redsysOrder = payload.order;
-      saveStore(store);
-
-      const safeBrand = escapeHtmlSafe(brandName);
-      const safeAction = escapeHtmlSafe(payload.actionUrl);
-      const safeParams = escapeHtmlSafe(payload.Ds_MerchantParameters);
-      const safeSig = escapeHtmlSafe(payload.Ds_Signature);
-
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(
-        `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Pago Seguro Redsys — ${safeBrand}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}button{background:#22c55e;color:#052e16;border:none;padding:12px 24px;border-radius:8px;font-weight:700;font-size:1rem;cursor:pointer;margin-top:16px;}</style></head><body><h2>🔒 Redirigiendo a la pasarela segura Redsys…</h2><p>${safeBrand} · Compra ${escapeHtmlSafe(escrow.id)} · ${(escrow.pricing ? escrow.pricing.totalEur : 0).toFixed(2)} €</p><form id="redsysForm" method="POST" action="${safeAction}"><input type="hidden" name="Ds_SignatureVersion" value="${payload.Ds_SignatureVersion}" /><input type="hidden" name="Ds_MerchantParameters" value="${safeParams}" /><input type="hidden" name="Ds_Signature" value="${safeSig}" /><button type="submit">Continuar al pago</button></form><script>document.getElementById("redsysForm").submit();</script></body></html>`
-      );
-    } catch (err) {
-      console.error("Error generando formulario Redsys:", err.message || err);
-      res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(
-        `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Error Redsys</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h2>❌ Error configurando Redsys: ${escapeHtmlSafe(err.message || err)}</h2></body></html>`
-      );
-    }
-    return;
-  }
-
-  if (urlPath === "/redsys-ok") {
-    const escrowParam = (parsedUrl.searchParams.get("escrow") || "").trim().toUpperCase();
-    const escrow = escrowParam ? getEscrowById(store, escrowParam) : null;
-    const brandName = escrow ? getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName || BOT_NAME) : BOT_NAME;
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    res.end(
-      `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Pago completado — ${escapeHtmlSafe(brandName)}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h1 style="color:#4ade80;">✅ ¡Pago recibido!</h1><p>En cuanto Redsys confirme la operación (unos segundos), recibirás tu entrada en PDF por WhatsApp automáticamente.</p></body></html>`
-    );
-    return;
-  }
-
-  if (urlPath === "/redsys-webhook" && req.method === "POST") {
-    const chunks = [];
-    let totalBytes = 0;
-    let aborted = false;
-    req.on("data", (c) => {
-      totalBytes += c.length;
-      if (totalBytes > 512 * 1024) {
-        aborted = true;
-        securityGuard.triggerAlert({
-          key: securityGuard.getClientIp(req),
-          type: "PAYLOAD GIGANTE WEBHOOK",
-          source: `IP ${securityGuard.getClientIp(req)}`,
-          details: "Intento de saturar /redsys-webhook con un body > 512 KB."
-        });
-        res.writeHead(413, { "Content-Type": "text/plain" });
-        res.end("Payload Too Large");
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", async () => {
-      if (aborted) return;
-      try {
-        const rawBody = Buffer.concat(chunks).toString("utf8");
-        const formParams = new URLSearchParams(rawBody);
-        const merchantParametersB64 = formParams.get("Ds_MerchantParameters") || "";
-        const signatureB64 = formParams.get("Ds_Signature") || "";
-
-        if (!merchantParametersB64 || !signatureB64) {
-          res.writeHead(400, { "Content-Type": "text/plain" });
-          res.end("Missing Redsys fields");
-          return;
-        }
-
-        const decoded = decodeRedsysParameters(merchantParametersB64);
-        const escrowIdFromData = decodeURIComponent(String(decoded.Ds_MerchantData || decoded.DS_MERCHANTDATA || "")).trim().toUpperCase();
-        const orderFromData = String(decoded.Ds_Order || decoded.DS_ORDER || "").trim();
-
-        let escrow = escrowIdFromData ? getEscrowById(store, escrowIdFromData) : null;
-        if (!escrow && orderFromData) {
-          escrow = Object.values(store.escrows || {}).find((e) => e && e.redsysOrder === orderFromData) || null;
-        }
-
-        if (!escrow) {
-          console.error("[REDSYS] Webhook recibido para compra no encontrada:", escrowIdFromData || orderFromData);
-          res.writeHead(200, { "Content-Type": "text/plain" });
-          res.end("OK");
-          return;
-        }
-
-        const groupCfg = ensureGroupConfig(store, escrow.sourceGroupId, escrow.sourceGroupName);
-        if (!groupCfg || !isRedsysConfigured(groupCfg.redsys)) {
-          console.error("[REDSYS] Grupo sin Redsys configurado:", escrow.sourceGroupId);
-          res.writeHead(400, { "Content-Type": "text/plain" });
-          res.end("Redsys not configured");
-          return;
-        }
-
-        const verification = verifyRedsysNotification({
-          merchantParametersB64,
-          signatureB64,
-          secretKeyBase64: decryptSecret(groupCfg.redsys.secretKey, SECRET_ENCRYPTION_SEED)
-        });
-
-        if (!verification.valid) {
-          console.error(`[REDSYS] Firma inválida para ${escrow.id}`);
-          securityGuard.triggerAlert({
-            key: securityGuard.getClientIp(req),
-            type: "FALSIFICACIÓN WEBHOOK REDSYS",
-            source: `IP ${securityGuard.getClientIp(req)}`,
-            details: `Intento de validar compra ${escrow.id} con firma Redsys falsa.`
-          });
-          res.writeHead(400, { "Content-Type": "text/plain" });
-          res.end("Invalid signature");
-          return;
-        }
-
-        if (verification.authorized) {
-          await completeEscrowByRedsys(escrow, verification);
-        } else {
-          console.log(`[REDSYS] Pago no autorizado para ${escrow.id} (Ds_Response=${verification.responseCode})`);
-        }
-
-        res.writeHead(200, { "Content-Type": "text/plain" });
-        res.end("OK");
-      } catch (err) {
-        console.error("Error en /redsys-webhook:", err.message || err);
-        res.writeHead(400, { "Content-Type": "text/plain" });
-        res.end("Error");
-      }
-    });
     return;
   }
 
@@ -458,17 +302,8 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/" || urlPath === "/qr") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    const refreshMeta = botStatus === "ready" ? "" : '<meta http-equiv="refresh" content="5">';
-    let bodyHtml = "<p>Iniciando WhatsApp... espera unos segundos.</p>";
-
-    if (botStatus === "ready") {
-      bodyHtml = '<p style="color:#4ade80;font-size:1.2rem;">✅ Bot conectado y activo (Baileys).</p>';
-    } else if (latestQrDataUrl) {
-      bodyHtml = `<p>Escanea este QR en WhatsApp &gt; Dispositivos vinculados:</p><img src="${latestQrDataUrl}" alt="QR WhatsApp" style="background:#fff;padding:12px;border-radius:12px;max-width:300px;" />`;
-    }
-
     res.end(
-      `<!doctype html><html lang="es"><head><meta charset="utf-8">${refreshMeta}<title>${BOT_NAME}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h1>${BOT_NAME}</h1>${bodyHtml}</body></html>`
+      `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>${escapeHtmlSafe(BOT_NAME)}</title><style>body{font-family:system-ui,sans-serif;background:#090d16;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h2>🔒 ${escapeHtmlSafe(BOT_NAME)}</h2><p style="color:#94a3b8;">Servicio activo. Los códigos QR y el panel son privados.</p></body></html>`
     );
     return;
   }
@@ -478,7 +313,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Servidor HTTP activo en puerto ${PORT} (salud: /health, QR web: /qr)`);
+  console.log(`Servidor HTTP activo en puerto ${PORT} (salud: /health, panel móvil privado: /admin)`);
 });
 
 function isAllowedGroupName(groupName) {
@@ -796,6 +631,45 @@ function formatSalesListText(filterQuery = "") {
   return lines.join("\n");
 }
 
+function buildWeeklyReportText() {
+  const weekMs = 7 * 24 * 60 * 60 * 1000;
+  const cutoff = Date.now() - weekMs;
+  const recent = getSalesLog(store, "").filter((s) => s && (s.completedAt || 0) >= cutoff);
+
+  if (recent.length === 0) {
+    return "📊 INFORME SEMANAL (últimos 7 días)\nℹ️ No hubo ventas completadas esta semana.";
+  }
+
+  let vol = 0;
+  let fees = 0;
+  let tickets = 0;
+  const byGroup = new Map();
+  for (const s of recent) {
+    vol += Number(s.totalEur) || 0;
+    fees += Number(s.feeEur) || 0;
+    tickets += Number(s.quantity) || 1;
+    const g = s.groupName || "Grupo";
+    if (!byGroup.has(g)) byGroup.set(g, { count: 0, vol: 0, fees: 0 });
+    const st = byGroup.get(g);
+    st.count += 1;
+    st.vol += Number(s.totalEur) || 0;
+    st.fees += Number(s.feeEur) || 0;
+  }
+
+  const lines = [
+    "📊 INFORME SEMANAL (últimos 7 días)",
+    `• Ventas: ${recent.length} · Entradas: ${tickets}`,
+    `• Volumen total: ${vol.toFixed(2)} €`,
+    `• Comisiones ganadas: ${fees.toFixed(2)} €`,
+    "",
+    "🏷️ Desglose por grupo:"
+  ];
+  for (const [g, st] of byGroup.entries()) {
+    lines.push(`• ${g}: ${st.count} venta(s) · ${st.vol.toFixed(2)} € (com: ${st.fees.toFixed(2)} €)`);
+  }
+  return lines.join("\n");
+}
+
 function buildSuperAdminPanelHelp() {
   const entries = getOrderedGroupEntries();
   const groupSummary = entries.length === 0
@@ -804,15 +678,10 @@ function buildSuperAdminPanelHelp() {
         .map((e) => {
           const st = e.config.enabled ? "🟢" : "🔴";
           const adminsStr = e.config.admins.length > 0 ? e.config.admins.map((a) => `+${a}`).join(", ") : "Solo tú";
-          const payStr = e.config.paymentMethod === "redsys"
-            ? "Redsys"
-            : e.config.paymentMethod === "both"
-              ? "Bizum + Redsys"
-              : "Bizum";
           const licStr = e.config.licenseExpiresAt
             ? ` · ⏳ ${formatDate(e.config.licenseExpiresAt)}`
             : " · ♾️";
-          return `*#${e.index}* ${st} *${e.brandName}*\n   👮 Admins: ${adminsStr} · 💳 Pago: ${payStr}${licStr}`;
+          return `*#${e.index}* ${st} *${e.brandName}*\n   👮 Admins: ${adminsStr} · 💶 ${Math.round((e.config.commissionRate ?? 0.1) * 100)}%${licStr}`;
         })
         .join("\n");
 
@@ -830,11 +699,10 @@ function buildSuperAdminPanelHelp() {
     `• \`!panel activar <#>\` / \`!panel desactivar <#>\` — Encender o apagar bot en ese grupo`,
     `• \`!panel licencia <#> <días|ilimitada>\` — Dar días de suscripción a un grupo`,
     `• \`!panel nombre <#> <Nuevo Nombre>\` — Adaptar el nombre/marca del bot en ese grupo`,
+    `• \`!panel bienvenida <#> <texto|defecto>\` — Bienvenida personalizada del grupo`,
     `• \`!panel admin <#> <teléfono>\` — Dar poderes de admin SOLO en ese grupo`,
     `• \`!panel quitaradmin <#> <teléfono>\` — Quitar admin de ese grupo`,
     `• \`!panel bizum <#> <num1, num2>\` — Configurar números Bizum de ese grupo`,
-    `• \`!panel redsys <#> <FUC> <terminal> <claveBase64> [test|prod]\` — Configurar pasarela Redsys de ese grupo`,
-    `• \`!panel pago <#> <bizum|redsys|ambos>\` — Elegir método de pago del grupo`,
     `• \`!panel comision <#> <porcentaje>\` — Cambiar % comisión (ej: \`10\`)`,
     `• \`!panel ventas [grupo]\` — Ver historial y totales de ventas`
   ].join("\n");
@@ -893,7 +761,6 @@ async function handleSuperAdminPanel(senderJid, rawArgs) {
           `Ahora puedes configurarlo SOLO para este grupo:`,
           `• \`!panel admin ${entry ? entry.index : 1} <teléfono>\``,
           `• \`!panel bizum ${entry ? entry.index : 1} <600111222, 600333444>\``,
-          `• \`!panel redsys ${entry ? entry.index : 1} <FUC> <terminal> <claveBase64> [test|prod]\``,
           `• \`!panel nombre ${entry ? entry.index : 1} <Marca>\``
         ].join("\n")
       );
@@ -918,10 +785,6 @@ async function handleSuperAdminPanel(senderJid, rawArgs) {
   if (sub === "info" || sub === "ver") {
     const bizums = config.bizumNumbers.length > 0 ? config.bizumNumbers.join(", ") : `${BIZUM_NUMBERS.join(", ")} (por defecto)`;
     const admins = config.admins.length > 0 ? config.admins.map((a) => `+${a}`).join(", ") : "Ninguno (solo 694311723)";
-    const redsysStatus = isRedsysConfigured(config.redsys)
-      ? `🟢 Configurado (FUC: ${config.redsys.merchantCode} · Term: ${config.redsys.terminal} · Clave: ${maskSecret(config.redsys.secretKey)} · Entorno: ${config.redsys.env})`
-      : "⚪ No configurado";
-
     const licenseInfo = config.licenseExpiresAt
       ? (() => {
           const daysLeft = Math.ceil((config.licenseExpiresAt - Date.now()) / (24 * 60 * 60 * 1000));
@@ -940,10 +803,9 @@ async function handleSuperAdminPanel(senderJid, rawArgs) {
         `• *Estado:* ${config.enabled ? "🟢 Activo" : "🔴 Desactivado"}`,
         `• *Licencia:* ${licenseInfo}`,
         `• *Admins locales:* ${admins}`,
-        `• *Método de pago:* ${config.paymentMethod}`,
         `• *Comisión:* ${Math.round((config.commissionRate ?? 0.1) * 100)}%`,
         `• *Bizums:* ${bizums}`,
-        `• *Redsys:* ${redsysStatus}`
+        `• *Bienvenida:* ${config.welcomeMessage ? "✅ Personalizada" : "Por defecto"}`
       ].join("\n")
     );
     return;
@@ -1081,83 +943,28 @@ async function handleSuperAdminPanel(senderJid, rawArgs) {
     }
     const nums = rawList.split(",").map((s) => s.trim()).filter(Boolean);
     config.bizumNumbers = nums;
-    if (config.paymentMethod !== "both") {
-      config.paymentMethod = "bizum";
-    }
-    saveStore(store);
+    saveStore(store, { immediate: true });
     await sendText(
       senderJid,
-      `📱 Bizums configurados para *#${index} ${brandName}*:\n${nums.map((n) => `• *${n}*`).join("\n")}\n💳 Método actual: *${config.paymentMethod}*`
+      `📱 Bizums configurados para *#${index} ${brandName}*:\n${nums.map((n) => `• *${n}*`).join("\n")}`
     );
     return;
   }
 
-  if (sub === "redsys") {
-    const merchantCode = (rest[1] || "").trim();
-    const terminal = (rest[2] || "").trim();
-    const secretKey = (rest[3] || "").trim();
-    const envArg = (rest[4] || "prod").trim().toLowerCase();
-    const env = envArg === "test" || envArg === "pruebas" ? "test" : "prod";
-
-    if (!merchantCode || !terminal || !secretKey) {
-      await sendText(
-        senderJid,
-        `❗ Uso: \`!panel redsys ${index} <FUC_Comercio> <Terminal> <ClaveSHA256_Base64> [prod|test]\`\nEjemplo: \`!panel redsys ${index} 999008881 001 sq7HjrUOBfKmC576ILgskD5srU870gJ7 prod\``
-      );
+  if (sub === "bienvenida" || sub === "welcome") {
+    const msg = rest.slice(1).join(" ").trim();
+    if (!msg) {
+      await sendText(senderJid, `❗ Uso: \`!panel bienvenida ${index} ¡Bienvenido @user a ${brandName}!\` (o \`defecto\`)`);
       return;
     }
-
-    const keyBytes = Buffer.from(secretKey, "base64").length;
-    if (keyBytes !== 24) {
-      await sendText(
-        senderJid,
-        `❌ La clave secreta Redsys en Base64 debe decodificar a 24 bytes (recibidos ${keyBytes}). Verifica que copiaste la clave SHA-256 completa del panel de Redsys.`
-      );
-      return;
-    }
-
-    config.redsys = {
-      merchantCode,
-      terminal: terminal.padStart(3, "0"),
-      secretKey: encryptSecret(secretKey, SECRET_ENCRYPTION_SEED),
-      env
-    };
-    config.paymentMethod = "redsys";
-    saveStore(store);
-
+    config.welcomeMessage = msg.toLowerCase() === "defecto" || msg.toLowerCase() === "default" ? "" : msg;
+    saveStore(store, { immediate: true });
     await sendText(
       senderJid,
-      [
-        `🏦 *Redsys configurado y activado en #${index} ${brandName}*`,
-        `• Comercio (FUC): *${merchantCode}*`,
-        `• Terminal: *${config.redsys.terminal}*`,
-        `• Clave: \`${maskSecret(secretKey)}\` _(cifrada con AES-256-GCM)_`,
-        `• Entorno: *${env === "test" ? "PRUEBAS (sis-t)" : "PRODUCCIÓN (sis)"}*`,
-        `• Webhook URL (automático): ${getPublicBaseUrl()}/redsys-webhook`,
-        `_(Si quieres aceptar también Bizum además de Redsys, pon \`!panel pago ${index} ambos\`)_`
-      ].join("\n")
+      config.welcomeMessage
+        ? `💬 Bienvenida personalizada guardada para *#${index} ${brandName}*.`
+        : `💬 Bienvenida restablecida por defecto en *#${index} ${brandName}*.`
     );
-    return;
-  }
-
-  if (sub === "pago" || sub === "metodo" || sub === "payment") {
-    const modeRaw = (rest[1] || "").toLowerCase();
-    let mode = "";
-    if (modeRaw === "bizum") mode = "bizum";
-    else if (modeRaw === "redsys") mode = "redsys";
-    else if (modeRaw === "ambos" || modeRaw === "both") mode = "both";
-
-    if (!mode) {
-      await sendText(senderJid, `❗ Uso: \`!panel pago ${index} bizum\`, \`!panel pago ${index} redsys\` o \`!panel pago ${index} ambos\``);
-      return;
-    }
-    if ((mode === "redsys" || mode === "both") && !isRedsysConfigured(config.redsys)) {
-      await sendText(senderJid, `⚠️ Primero configura la API de Redsys para *#${index} ${brandName}* con \`!panel redsys ${index} <FUC> <terminal> <claveBase64>\`.`);
-      return;
-    }
-    config.paymentMethod = mode;
-    saveStore(store);
-    await sendText(senderJid, `💳 Método de pago en *#${index} ${brandName}* cambiado a: *${mode}*.`);
     return;
   }
 
@@ -1806,10 +1613,6 @@ async function sendBuyerBizumInstructions(escrow, pdfCheck = null) {
   const groupCfg = escrow.sourceGroupId ? ensureGroupConfig(store, escrow.sourceGroupId, escrow.sourceGroupName) : null;
   const brandName = getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName);
   const feePct = Math.round(((groupCfg && typeof groupCfg.commissionRate === "number" ? groupCfg.commissionRate : 0.1) * 100));
-  const payMethod = (groupCfg && groupCfg.paymentMethod) || "bizum";
-  const hasRedsys = Boolean(groupCfg && isRedsysConfigured(groupCfg.redsys));
-  const useRedsys = hasRedsys && (payMethod === "redsys" || payMethod === "both");
-  const useBizum = !useRedsys || payMethod === "both";
   const groupBizums = groupCfg && Array.isArray(groupCfg.bizumNumbers) && groupCfg.bizumNumbers.length > 0
     ? groupCfg.bizumNumbers
     : BIZUM_NUMBERS;
@@ -1820,25 +1623,18 @@ async function sendBuyerBizumInstructions(escrow, pdfCheck = null) {
       : `✅ *${brandName} — ¡El vendedor ya mandó ${neededQty > 1 ? `las ${neededQty} entradas verificadas` : "la entrada verificada"}! (${escrow.id})*`;
 
   const totalLine = pricing.totalEur > 0
-    ? `💳 Total a pagar: *${pricing.totalEur.toFixed(2)} €* (${pricing.basePriceEur.toFixed(2)} € + ${feePct}% gestión)`
-    : `💳 Realiza el pago del importe acordado (+${feePct}% gestión)`;
+    ? `💳 Total Bizum: *${pricing.totalEur.toFixed(2)} €* (${pricing.basePriceEur.toFixed(2)} € + ${feePct}% gestión)`
+    : `💳 Realiza el Bizum del importe acordado (+${feePct}% gestión)`;
 
-  const paymentLines = [];
-  if (useRedsys) {
-    const redsysLink = `${getPublicBaseUrl()}/redsys-pay/${encodeURIComponent(escrow.id)}`;
-    paymentLines.push(`🏦 *Pago instantáneo con tarjeta (Redsys):*\n👉 ${redsysLink}\n_(Entrega automática del PDF en cuanto pagues)_`);
-  }
-  if (useBizum) {
-    const bizumList = groupBizums.map((n) => `• *${n}*`).join("\n");
-    paymentLines.push(`📱 *Haz Bizum a uno de estos números:*\n${bizumList}\n📝 Concepto obligatorio: *${escrow.id}*`);
-  }
+  const bizumList = groupBizums.map((n) => `• *${n}*`).join("\n");
 
   const captionLines = [
     headerLine,
     eventBlock || null,
     pdfCheck && pdfCheck.verdict === "SOSPECHOSO" ? formatPdfCheckShort(pdfCheck) : null,
     totalLine,
-    ...paymentLines
+    `📱 *Haz Bizum a uno de estos números:*\n${bizumList}`,
+    `📝 Concepto obligatorio: *${escrow.id}*`
   ].filter(Boolean).join("\n");
 
   if (fs.existsSync(BANNER_PAGO_PATH)) {
@@ -1851,15 +1647,13 @@ async function sendBuyerBizumInstructions(escrow, pdfCheck = null) {
     await sendPrivateText(escrow.buyer, captionLines);
   }
 
-  if (useBizum) {
-    const pollMsg = await sendPrivatePoll(
-      escrow.buyer,
-      `💳 ${escrow.id} — Cuando hagas el Bizum, pulsa abajo:`,
-      ["💳 Ya he pagado", "❌ Cancelar compra"]
-    );
-    escrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
-    saveStore(store);
-  }
+  const pollMsg = await sendPrivatePoll(
+    escrow.buyer,
+    `💳 ${escrow.id} — Cuando hagas el Bizum, pulsa abajo:`,
+    ["💳 Ya he pagado", "❌ Cancelar compra"]
+  );
+  escrow.buyerPollMsgId = pollMsg && pollMsg.key ? pollMsg.key.id : null;
+  saveStore(store);
 }
 
 async function cancelEscrowByParty(escrow, actorIdentity, actorJid) {
@@ -1950,76 +1744,6 @@ async function completeEscrowByStripe(escrow, session) {
   } catch (_) {}
 
   console.log(`[STRIPE OK] ${escrow.id} pagada (${pricing.totalEur.toFixed(2)} €) y ${tickets.length} PDF(s) entregados.`);
-  sendBuyerRatingPoll(escrow).catch(() => {});
-  return true;
-}
-
-async function completeEscrowByRedsys(escrow, verification = {}) {
-  if (!escrow) return false;
-  if (escrow.status === ESCROW_STATUS.COMPLETED) return true;
-  if (escrow.status === ESCROW_STATUS.CANCELLED) return false;
-
-  const tickets = loadTicketBuffers(escrow);
-  if (tickets.length === 0) {
-    console.error(`[REDSYS] Falta el PDF para entregar en ${escrow.id}`);
-    return false;
-  }
-
-  const brandName = getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName);
-  escrow.status = ESCROW_STATUS.COMPLETED;
-  escrow.completedAt = Date.now();
-  escrow.paidViaRedsys = true;
-  escrow.redsysAuthCode = (verification && verification.params && (verification.params.Ds_AuthorisationCode || verification.params.DS_AUTHORISATIONCODE)) || null;
-  escrow.buyerPollMsgId = null;
-  escrow.adminPollMsgId = null;
-  recordCompletedTrade(store, escrow);
-  saveStore(store);
-  recordAndNotifySale(escrow, "Redsys");
-
-  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
-  const qty = escrow.quantity || tickets.length || 1;
-
-  try {
-    for (let i = 0; i < tickets.length; i++) {
-      const t = tickets[i];
-      const caption =
-        tickets.length === 1
-          ? `🎟️ *¡Pago Redsys confirmado (${escrow.id} · ${brandName})!*\nAquí tienes tu entrada en PDF. ¡Disfruta!`
-          : `🎟️ *Entrada ${i + 1}/${tickets.length} (${escrow.id} · ${brandName})* — ¡Pago confirmado!`;
-      await sendPrivateContent(escrow.buyer, {
-        document: t.buffer,
-        mimetype: t.mimetype,
-        fileName: t.filename,
-        caption
-      });
-    }
-  } catch (error) {
-    console.error(`[REDSYS] Error enviando PDF al comprador (${escrow.id}):`, error.message || error);
-  }
-
-  try {
-    await sendPrivateText(
-      escrow.seller,
-      `✅ *Compra ${escrow.id} pagada por Redsys* (${brandName} · ${qty} ${qty === 1 ? "entrada" : "entradas"}).\nEl comprador ya pagó y recibió el PDF. El admin te enviará tus *${pricing.basePriceEur.toFixed(2)} €* en breve.`
-    );
-  } catch (_) {}
-
-  const adminPhones = getNotificationAdminsForGroup(escrow.sourceGroupId);
-  for (const adminPhone of adminPhones) {
-    try {
-      await sendPrivateText(
-        adminPhone,
-        [
-          `🏦 *PAGO REDSYS RECIBIDO (${escrow.id} · ${brandName})* (${qty} ${qty === 1 ? "entrada" : "entradas"})`,
-          `✅ PDF entregado automáticamente a *${formatParty(escrow.buyer)}*`,
-          `💵 Cobrado: *${pricing.totalEur.toFixed(2)} €* (Comisión: *${pricing.feeEur.toFixed(2)} €*)`,
-          `📤 Enviar al vendedor (*${formatParty(escrow.seller)}*): *${pricing.basePriceEur.toFixed(2)} €*`
-        ].join("\n")
-      );
-    } catch (_) {}
-  }
-
-  console.log(`[REDSYS OK] ${escrow.id} (${brandName}) pagada (${pricing.totalEur.toFixed(2)} €) y ${tickets.length} PDF(s) entregados.`);
   sendBuyerRatingPoll(escrow).catch(() => {});
   return true;
 }
@@ -2456,6 +2180,49 @@ async function handlePrivateMessage(rawMsg) {
     saveStore(store);
     await sendText(senderJid, `✅ Instagram *${body}* guardado en tu perfil.`);
     return;
+  }
+
+  // 0c) Pending post-purchase dispute explanation from buyer
+  if (body && pendingDisputes.size > 0) {
+    let matchedDisputeKey = null;
+    for (const [dKey, dCtx] of pendingDisputes.entries()) {
+      if (Date.now() - dCtx.createdAt > 15 * 60 * 1000) {
+        pendingDisputes.delete(dKey);
+        continue;
+      }
+      if (matchesUser(dCtx.buyer, sender) || dKey === senderJid) {
+        matchedDisputeKey = dKey;
+        break;
+      }
+    }
+    if (matchedDisputeKey) {
+      const dCtx = pendingDisputes.get(matchedDisputeKey);
+      pendingDisputes.delete(matchedDisputeKey);
+      const escrow = getEscrowById(store, dCtx.escrowId);
+      if (escrow) {
+        escrow.disputed = true;
+        escrow.disputeReason = body;
+        escrow.disputedAt = Date.now();
+        saveStore(store, { immediate: true });
+      }
+      await sendText(senderJid, `📩 *Incidencia registrada (${dCtx.escrowId}).* El administrador ha recibido tu mensaje y revisará el caso cuanto antes.`);
+
+      const reportText = [
+        `🚨 *DISPUTA / INCIDENCIA ABIERTA (${dCtx.escrowId})*`,
+        `🏷️ *Grupo:* ${dCtx.groupName}`,
+        `🛒 *Comprador:* ${formatParty(dCtx.buyer)}`,
+        `🎟️ *Vendedor:* ${formatParty(dCtx.seller)}`,
+        `📝 *Motivo del comprador:* ${body}`
+      ].join("\n");
+
+      for (const adminPhone of getNotificationAdminsForGroup(dCtx.groupId)) {
+        sendPrivateText(adminPhone, reportText).catch(() => {});
+      }
+      if (typeof telegramBridge !== "undefined" && telegramBridge) {
+        telegramBridge.sendMessage("", escapeHtmlSafe(reportText.replace(/\*/g, ""))).catch(() => {});
+      }
+      return;
+    }
   }
 
   // 1a) Native WhatsApp Interactive Reply Buttons for Super Admin (694311723)
@@ -3606,12 +3373,26 @@ async function handlePollUpdate(key, pollUpdates) {
         ctx.buyer,
         isPositive
           ? `🙏 ¡Gracias por tu valoración positiva de *${formatParty(ctx.seller)}* (${ctx.escrowId})!`
-          : `⚠️ Gracias por avisar sobre *${ctx.escrowId}*. Hemos notificado al administrador para revisarlo.`
+          : `⚠️ *Incidencia abierta (${ctx.escrowId}).*\nPor favor, respóndeme aquí brevemente qué ocurrió (ej: entrada no válida, fallo al entrar...) para pasárselo al administrador inmediatamente.`
       );
     } catch (_) {}
 
     if (!isPositive) {
-      const alertMsg = `⚠️ *INCIDENCIA REPORTADA EN VALORACIÓN (${ctx.escrowId})*\n🏷️ Grupo: *${ctx.groupName}*\n🛒 Comprador: *${formatParty(ctx.buyer)}*\n🎟️ Vendedor: *${formatParty(ctx.seller)}*`;
+      const buyerKey = (ctx.buyer && (ctx.buyer.key || ctx.buyer.phone || ctx.buyer.lid)) || ctx.escrowId;
+      const escrow = getEscrowById(store, ctx.escrowId);
+      if (escrow) {
+        escrow.disputed = true;
+        saveStore(store, { immediate: true });
+      }
+      pendingDisputes.set(buyerKey, {
+        escrowId: ctx.escrowId,
+        groupId: escrow ? escrow.sourceGroupId : "",
+        groupName: ctx.groupName,
+        seller: ctx.seller,
+        buyer: ctx.buyer,
+        createdAt: Date.now()
+      });
+      const alertMsg = `⚠️ *INCIDENCIA REPORTADA EN VALORACIÓN (${ctx.escrowId})*\n🏷️ Grupo: *${ctx.groupName}*\n🛒 Comprador: *${formatParty(ctx.buyer)}*\n🎟️ Vendedor: *${formatParty(ctx.seller)}*\n_(Esperando explicación del comprador...)_`;
       if (ESCROW_ADMIN_PHONE) sendPrivateText(ESCROW_ADMIN_PHONE, alertMsg).catch(() => {});
       if (typeof telegramBridge !== "undefined" && telegramBridge) {
         telegramBridge.sendMessage("", escapeHtmlSafe(alertMsg.replace(/\*/g, ""))).catch(() => {});
@@ -3866,12 +3647,17 @@ async function startBot() {
             recordInvite(store, groupId, groupName, authorIdentity, memberIdentity.key, Date.now());
           }
 
-          // Ask new member to say "Hola" privately to unlock group chat
+          // Ask new member to say "Hola" privately to unlock group chat (supports custom welcomeMessage per group)
           if (memberRecord && memberRecord.verifiedGreeting === false) {
             const botPhone = getBotPhoneDigits();
             const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=Hola` : "";
+            const gCfg = ensureGroupConfig(store, groupId, groupName);
+            const customWelcome = gCfg && gCfg.welcomeMessage ? gCfg.welcomeMessage.trim() : "";
+            const welcomeText = customWelcome
+              ? `${customWelcome.replace(/@user\b/gi, `@${jidUser(pJid)}`)}\n🔒 Envíame *Hola* por privado para poder escribir.${waLink}`
+              : `👋 ¡Bienvenido/a @${jidUser(pJid)}!\n🔒 Para poder escribir en el grupo, envíame primero *Hola* por privado.${waLink}`;
             const sentWelcome = await sock.sendMessage(groupId, {
-              text: `👋 ¡Bienvenido/a @${jidUser(pJid)}!\n🔒 Para poder escribir en el grupo, envíame primero *Hola* por privado.${waLink}`,
+              text: welcomeText,
               mentions: [pJid]
             });
             if (sentWelcome && sentWelcome.key) {
@@ -3972,7 +3758,6 @@ const adminMenu = createAdminMenuController({
   sendPrivatePoll,
   formatDate,
   formatParty,
-  isRedsysConfigured,
   encryptSecret,
   secretSeed: SECRET_ENCRYPTION_SEED,
   getPublicBaseUrl,
@@ -3996,6 +3781,80 @@ const adminMenu = createAdminMenuController({
   phoneToJid,
   ensureGroup,
   getGroupBrandName
+});
+
+function buildFullBackupExport() {
+  const ticketsDir = path.join(DATA_DIR, "escrow_tickets");
+  const escrowTickets = {};
+  let totalTicketBytes = 0;
+  const MAX_TICKET_BYTES = 28 * 1024 * 1024;
+  if (fs.existsSync(ticketsDir)) {
+    try {
+      for (const fname of fs.readdirSync(ticketsDir)) {
+        const fullPath = path.join(ticketsDir, fname);
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile() || totalTicketBytes + stat.size > MAX_TICKET_BYTES) continue;
+        escrowTickets[fname] = fs.readFileSync(fullPath).toString("base64");
+        totalTicketBytes += stat.size;
+      }
+    } catch (_) {}
+  }
+  const now = new Date();
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}_${pad2(now.getHours())}-${pad2(now.getMinutes())}`;
+  const filename = `bot-logs-backup-${stamp}.json`;
+  const payload = { version: 1, exportedAt: now.toISOString(), botName: BOT_NAME, store, escrowTickets };
+  return {
+    buffer: Buffer.from(JSON.stringify(payload), "utf8"),
+    filename,
+    summary: {
+      groups: Object.keys(store.groups || {}).length,
+      escrows: Object.keys(store.escrows || {}).length,
+      sales: Array.isArray(store.salesLog) ? store.salesLog.length : 0,
+      profiles: Object.keys(store.userProfiles || {}).length,
+      blacklist: Object.keys(store.blacklist || {}).length,
+      ticketFiles: Object.keys(escrowTickets).length
+    }
+  };
+}
+
+const webAdminHandler = createWebAdminHandler({
+  encryptionSeed: SECRET_ENCRYPTION_SEED,
+  adminPassword: ADMIN_WEB_PASSWORD,
+  botName: BOT_NAME,
+  securityGuard,
+  exportFullBackupJson: buildFullBackupExport,
+  getDashboardData: () => {
+    const sales = getSalesLog(store, "");
+    let totalVolumeEur = 0;
+    let totalFeesEur = 0;
+    for (const s of sales) {
+      totalVolumeEur += Number(s.totalEur) || 0;
+      totalFeesEur += Number(s.feeEur) || 0;
+    }
+    const openEscrowsCount = Object.values(store.escrows || {}).filter((e) =>
+      [ESCROW_STATUS.WAITING_TICKET, ESCROW_STATUS.TICKET_RECEIVED, ESCROW_STATUS.WAITING_PROOF, ESCROW_STATUS.WAITING_ADMIN_CONFIRM].includes(e.status)
+    ).length;
+
+    return {
+      botStatus,
+      totalVolumeEur,
+      totalFeesEur,
+      totalSalesCount: sales.length,
+      openEscrowsCount,
+      groups: getOrderedGroupEntries().map((e) => ({
+        index: e.index,
+        brandName: e.brandName,
+        enabled: e.config.enabled,
+        commissionPct: Math.round((e.config.commissionRate ?? 0.1) * 100),
+        adminsLabel: e.config.admins.length > 0 ? e.config.admins.map((a) => `+${a}`).join(", ") : "Solo tú",
+        bizumsLabel: e.config.bizumNumbers.length > 0 ? e.config.bizumNumbers.join(", ") : BIZUM_NUMBERS.join(", "),
+        licenseLabel: e.config.licenseExpiresAt ? `Hasta ${formatDate(e.config.licenseExpiresAt)}` : "Ilimitada"
+      })),
+      recentSales: sales.slice(-10).reverse(),
+      securityEvents: securityGuard.getRecentEvents()
+    };
+  }
 });
 
 const telegramBridge = createTelegramBridge({
@@ -4122,12 +3981,19 @@ const telegramBridge = createTelegramBridge({
         groupId: e.groupId,
         brandName: e.brandName,
         enabled: e.config.enabled,
-        paymentMethod: e.config.paymentMethod,
         commissionPct: Math.round((e.config.commissionRate ?? 0.1) * 100),
-        redsysConfigured: isRedsysConfigured(e.config.redsys),
         adminsLabel: e.config.admins.length > 0 ? e.config.admins.map((a) => `+${a}`).join(", ") : "Solo tú",
+        bizumsLabel: e.config.bizumNumbers.length > 0 ? e.config.bizumNumbers.join(", ") : BIZUM_NUMBERS.join(", "),
         licenseLabel: e.config.licenseExpiresAt ? `Hasta ${formatDate(e.config.licenseExpiresAt)}` : "Ilimitada"
       }));
+    },
+
+    createWebLoginLink() {
+      return webAdminHandler.createOneTimeLoginLink(getPublicBaseUrl());
+    },
+
+    getWeeklyReport() {
+      return buildWeeklyReportText();
     },
 
     getOpenEscrowsCompact() {
@@ -4170,14 +4036,6 @@ const telegramBridge = createTelegramBridge({
         config.enabled = true;
         saveStore(store, { immediate: true });
         return `⏳ +${days} días en ${brandName} (hasta ${formatDate(config.licenseExpiresAt)})`;
-      }
-      if (type === "pay") {
-        if ((mode === "redsys" || mode === "both") && !isRedsysConfigured(config.redsys)) {
-          return "⚠️ Configura Redsys primero para este grupo.";
-        }
-        config.paymentMethod = mode;
-        saveStore(store, { immediate: true });
-        return `💳 Método de pago cambiado a ${mode}`;
       }
       if (type === "fee") {
         config.commissionRate = Number(pct) / 100;
@@ -4732,6 +4590,24 @@ setInterval(async () => {
     console.error("[BACKUP] Error en backup automático diario:", err.message || err);
   }
 }, 15 * 60 * 1000);
+
+// 4) Automatic weekly sales report sent to Telegram every Sunday evening
+setInterval(async () => {
+  if (!telegramBridge || !telegramBridge.isConfigured() || !telegramBridge.getAdminChatId()) return;
+  const now = new Date();
+  if (now.getDay() !== 0 || now.getHours() < 20) return; // Sunday >= 20:00
+  const weekKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  if (store.lastWeeklyReportDate === weekKey) return;
+
+  try {
+    const report = buildWeeklyReportText();
+    await telegramBridge.sendMessage("", escapeHtmlSafe(report));
+    store.lastWeeklyReportDate = weekKey;
+    saveStore(store, { immediate: true });
+  } catch (err) {
+    console.error("[REPORT] Error enviando informe semanal:", err.message || err);
+  }
+}, 30 * 60 * 1000);
 
 // Flush debounced store writes cleanly on shutdown (Render redeploy/restart)
 process.on("SIGINT", () => {

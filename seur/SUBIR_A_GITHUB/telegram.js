@@ -289,8 +289,10 @@ function createTelegramBridge({
       `🛠️ <b>PANEL DE ADMIN — ${escapeHtml(botName)}</b>`,
       `Solo autorizado para <b>@${escapeHtml(cleanAdminUsername)}</b>.`,
       ``,
-      `📡 <b>CONEXIÓN WHATSAPP</b>`,
-      `• <code>/panel</code> — 🎛️ Panel completo con BOTONES clicables (se edita en el mismo mensaje)`,
+      `📡 <b>CONEXIÓN Y PANEL</b>`,
+      `• <code>/panel</code> — 🎛️ Panel completo con BOTONES clicables`,
+      `• <code>/web</code> — 📱 Generar enlace cifrado (1 uso) para abrir la web móvil /admin`,
+      `• <code>/informe</code> — 📊 Informe semanal de ventas y comisiones por grupo`,
       `• <code>/estado</code> — Estado del bot, WhatsApp, grupos y compras`,
       `• <code>/qr</code> — Envía el QR actual si WhatsApp no está vinculado`,
       `• <code>/reconectar</code> — Reinicia la conexión de WhatsApp sin borrar sesión`,
@@ -343,11 +345,15 @@ function createTelegramBridge({
         ],
         [
           { text: "✅ Verificar saludos", callback_data: "p:verifyall" },
-          { text: "📲 Enviar QR", callback_data: "p:qr" }
+          { text: "📱 Web Móvil /web", callback_data: "p:web" }
         ],
         [
-          { text: "🔄 Reconectar WA", callback_data: "p:reconnect" },
+          { text: "📊 Informe semanal", callback_data: "p:report" },
           { text: "💾 Backup /logs", callback_data: "p:logs" }
+        ],
+        [
+          { text: "📲 Enviar QR", callback_data: "p:qr" },
+          { text: "🔄 Reconectar WA", callback_data: "p:reconnect" }
         ]
       ]
     };
@@ -358,7 +364,7 @@ function createTelegramBridge({
     const groups = actions.getPanelGroups ? actions.getPanelGroups() : [];
     const rows = groups.slice(0, 12).map((g) => [
       {
-        text: `#${g.index} ${g.enabled ? "🟢" : "🔴"} ${g.brandName.slice(0, 28)} (${g.paymentMethod})`,
+        text: `#${g.index} ${g.enabled ? "🟢" : "🔴"} ${g.brandName.slice(0, 30)} (${g.commissionPct}%)`,
         callback_data: `p:grp:${g.index}`
       }
     ]);
@@ -380,8 +386,8 @@ function createTelegramBridge({
       `• Estado: <b>${g.enabled ? "🟢 Activo" : "🔴 Desactivado"}</b>\n` +
       `• Licencia: <b>${escapeHtml(g.licenseLabel)}</b>\n` +
       `• Admins locales: <code>${escapeHtml(g.adminsLabel)}</code>\n` +
-      `• Pago: <b>${escapeHtml(g.paymentMethod)}</b> · Comisión: <b>${g.commissionPct}%</b>\n` +
-      `• Redsys: <b>${g.redsysConfigured ? "🟢 Configurado" : "⚪ No"}</b>`;
+      `• Bizum: <code>${escapeHtml(g.bizumsLabel || "Por defecto")}</code>\n` +
+      `• Comisión: <b>${g.commissionPct}%</b>`;
 
     const keyboard = {
       inline_keyboard: [
@@ -392,11 +398,6 @@ function createTelegramBridge({
         [
           { text: "♾️ Licencia ilimitada", callback_data: `p:glic0:${g.index}` },
           { text: "🚪 Sacar bot del grupo", callback_data: `p:gleaveask:${g.index}` }
-        ],
-        [
-          { text: "📱 Bizum", callback_data: `p:gpay:${g.index}:bizum` },
-          { text: "🏦 Redsys", callback_data: `p:gpay:${g.index}:redsys` },
-          { text: "📱+🏦 Ambos", callback_data: `p:gpay:${g.index}:both` }
         ],
         [
           { text: "💶 5%", callback_data: `p:gfee:${g.index}:5` },
@@ -586,6 +587,27 @@ function createTelegramBridge({
       return;
     }
 
+    if (action === "web" && actions.createWebLoginLink) {
+      const link = actions.createWebLoginLink();
+      await answerCallbackQuery(cq.id, "Enlace privado creado");
+      await sendMessage(
+        chatId,
+        `📱 <b>Acceso Web Móvil Privado (/admin)</b>\n` +
+          `👉 ${escapeHtml(link)}\n\n` +
+          `<i>🔒 Enlace cifrado de UN SOLO USO (caduca en 5 min). Solo abre desde tu móvil.</i>`
+      );
+      return;
+    }
+
+    if (action === "report" && actions.getWeeklyReport) {
+      const text = actions.getWeeklyReport();
+      await editMessageText(chatId, messageId, escapeHtml(text).slice(0, 3900), {
+        inline_keyboard: [[{ text: "⬅️ Volver al panel", callback_data: "p:main" }]]
+      });
+      await answerCallbackQuery(cq.id);
+      return;
+    }
+
     await answerCallbackQuery(cq.id);
   }
 
@@ -643,6 +665,25 @@ function createTelegramBridge({
     if (cmd === "/panel" || cmd === "/botones") {
       const { html, keyboard } = buildInlineMainPanel();
       await sendMessage(chatId, html, { reply_markup: keyboard });
+      return;
+    }
+
+    if (cmd === "/web" || cmd === "/admin") {
+      if (actions.createWebLoginLink) {
+        const link = actions.createWebLoginLink();
+        await sendMessage(
+          chatId,
+          `📱 <b>Acceso Web Móvil Privado (/admin)</b>\n` +
+            `👉 ${escapeHtml(link)}\n\n` +
+            `<i>🔒 Enlace cifrado de UN SOLO USO (caduca en 5 min). Solo funciona desde móvil.</i>`
+        );
+      }
+      return;
+    }
+
+    if (cmd === "/informe" || cmd === "/reporte") {
+      const text = actions.getWeeklyReport ? actions.getWeeklyReport() : actions.listSales("");
+      await sendMessage(chatId, escapeHtml(text));
       return;
     }
 
@@ -956,6 +997,8 @@ function createTelegramBridge({
       await tgRequest("setMyCommands", {
         commands: [
           { command: "panel", description: "🎛️ Panel interactivo con botones reales" },
+          { command: "web", description: "📱 Enlace cifrado a la web móvil /admin" },
+          { command: "informe", description: "📊 Informe semanal de ventas por grupo" },
           { command: "help", description: "Ver todos los comandos de admin" },
           { command: "estado", description: "Estado del bot y WhatsApp" },
           { command: "qr", description: "Enviar código QR actual de WhatsApp" },
