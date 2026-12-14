@@ -321,8 +321,17 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/" || urlPath === "/qr") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    const refreshMeta = botStatus === "ready" ? "" : '<meta http-equiv="refresh" content="5">';
+    let bodyHtml = "<p>Iniciando WhatsApp... espera unos segundos.</p>";
+
+    if (botStatus === "ready") {
+      bodyHtml = '<p style="color:#4ade80;font-size:1.2rem;">✅ Bot conectado y activo.</p>';
+    } else if (latestQrDataUrl) {
+      bodyHtml = `<p>Escanea este QR en WhatsApp &gt; Dispositivos vinculados:</p><img src="${latestQrDataUrl}" alt="QR WhatsApp" style="background:#fff;padding:12px;border-radius:12px;max-width:300px;" />`;
+    }
+
     res.end(
-      `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>${escapeHtmlSafe(BOT_NAME)}</title><style>body{font-family:system-ui,sans-serif;background:#090d16;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h2>🔒 ${escapeHtmlSafe(BOT_NAME)}</h2><p style="color:#94a3b8;">Servicio activo. Los códigos QR y el panel son privados.</p></body></html>`
+      `<!doctype html><html lang="es"><head><meta charset="utf-8">${refreshMeta}<title>${escapeHtmlSafe(BOT_NAME)}</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px;}</style></head><body><h1>${escapeHtmlSafe(BOT_NAME)}</h1>${bodyHtml}</body></html>`
     );
     return;
   }
@@ -332,7 +341,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Servidor HTTP activo en puerto ${PORT} (salud: /health, panel móvil privado: /admin)`);
+  console.log(`Servidor HTTP activo en puerto ${PORT} (salud: /health, QR público: /qr, panel móvil: /admin)`);
 });
 
 function isAllowedGroupName(groupName) {
@@ -3481,95 +3490,122 @@ async function handlePollUpdate(key, pollUpdates) {
   }
 }
 
+let isStartingBot = false;
+let profileConfiguredOnce = false;
+
 async function startBot() {
-  if (!baileysApi) {
-    baileysApi = await import("@whiskeysockets/baileys");
-  }
+  if (isStartingBot) return;
+  isStartingBot = true;
+  try {
+    if (!baileysApi) {
+      baileysApi = await import("@whiskeysockets/baileys");
+    }
 
-  const makeWASocket = baileysApi.default || baileysApi.makeWASocket;
-  const { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion } = baileysApi;
+    const makeWASocket = baileysApi.default || baileysApi.makeWASocket;
+    const { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, Browsers } = baileysApi;
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const { version } = await fetchLatestBaileysVersion();
 
-  sock = makeWASocket({
-    version,
-    auth: state,
-    logger: pino({ level: "silent" }),
-    browser: [BOT_NAME, "Chrome", "1.0.0"],
-    syncFullHistory: false,
-    markOnlineOnConnect: false,
-    getMessage: async (key) => {
-      if (key && key.id && pollMessageStore.has(key.id)) {
-        return pollMessageStore.get(key.id);
+    if (sock) {
+      try { sock.ev.removeAllListeners(); } catch (_) {}
+      try { sock.end(undefined); } catch (_) {}
+      sock = null;
+    }
+
+    const browserTuple = Browsers && typeof Browsers.macOS === "function"
+      ? Browsers.macOS("Chrome")
+      : ["Ubuntu", "Chrome", "20.0.04"];
+
+    sock = makeWASocket({
+      version,
+      auth: state,
+      logger: pino({ level: "silent" }),
+      browser: browserTuple,
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      keepAliveIntervalMs: 25000,
+      connectTimeoutMs: 60000,
+      retryRequestDelayMs: 2000,
+      getMessage: async (key) => {
+        if (key && key.id && pollMessageStore.has(key.id)) {
+          return pollMessageStore.get(key.id);
+        }
+        return undefined;
       }
-      return undefined;
-    }
-  });
+    });
 
-  sock.ev.on("creds.update", saveCreds);
+    sock.ev.on("creds.update", saveCreds);
 
-  // Learn LID <-> Phone mappings automatically from WhatsApp contacts sync
-  const ingestContacts = (contacts) => {
-    for (const c of contacts || []) {
-      const pJid = (c.jid && String(c.jid).endsWith("@s.whatsapp.net") && c.jid) ||
-        (c.id && String(c.id).endsWith("@s.whatsapp.net") && c.id) || "";
-      const lJid = (c.lid && isLidJid(c.lid) && c.lid) ||
-        (c.id && isLidJid(c.id) && c.id) || "";
-      if (lJid && pJid) {
-        cacheLidPhone(lJid, jidUser(pJid));
+    // Learn LID <-> Phone mappings automatically from WhatsApp contacts sync
+    const ingestContacts = (contacts) => {
+      for (const c of contacts || []) {
+        const pJid = (c.jid && String(c.jid).endsWith("@s.whatsapp.net") && c.jid) ||
+          (c.id && String(c.id).endsWith("@s.whatsapp.net") && c.id) || "";
+        const lJid = (c.lid && isLidJid(c.lid) && c.lid) ||
+          (c.id && isLidJid(c.id) && c.id) || "";
+        if (lJid && pJid) {
+          cacheLidPhone(lJid, jidUser(pJid));
+        }
       }
-    }
-  };
-  sock.ev.on("contacts.upsert", ingestContacts);
-  sock.ev.on("contacts.update", ingestContacts);
+    };
+    sock.ev.on("contacts.upsert", ingestContacts);
+    sock.ev.on("contacts.update", ingestContacts);
 
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+    sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr } = update;
 
-    if (qr) {
-      botStatus = "qr";
-      try {
-        latestQrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
-      } catch (_) {}
-      console.log("\nEscanea este QR en /qr o desde la terminal:\n");
-      qrcode.generate(qr, { small: true });
-      telegramBridge.notifyQr(qr).catch(() => {});
-    }
-
-    if (connection === "open") {
-      botStatus = "ready";
-      latestQrDataUrl = "";
-      console.log(`${BOT_NAME} conectado con Baileys (bajo consumo RAM).`);
-      console.log(`Admin Compra Segura: +${ESCROW_ADMIN_PHONE}`);
-      console.log("Comandos activos: !help, !compra, !sospechosos, !reportar, !fiable, !limpiar, !verify");
-      telegramBridge.notifyConnected(getBotPhoneDigits()).catch(() => {});
-      await configureBotProfile();
-      await syncAllGroups();
-    }
-
-    if (connection === "close") {
-      const statusCode =
-        lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
-          ? lastDisconnect.error.output.statusCode
-          : 0;
-      const loggedOut = statusCode === DisconnectReason.loggedOut;
-      botStatus = loggedOut ? "logged_out" : "reconnecting";
-      console.log(`Conexión cerrada (código ${statusCode}). ${loggedOut ? "Sesión cerrada." : "Reconectando..."}`);
-      telegramBridge.notifyDisconnected({ loggedOut, statusCode }).catch(() => {});
-
-      if (loggedOut) {
+      if (qr) {
+        botStatus = "qr";
         try {
-          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+          latestQrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
         } catch (_) {}
+        console.log("\nEscanea este QR en /qr o desde la terminal:\n");
+        qrcode.generate(qr, { small: true });
+        telegramBridge.notifyQr(qr).catch(() => {});
       }
 
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(() => {
-        startBot().catch((err) => console.error("Error reconectando:", err.message || err));
-      }, 3000);
-    }
-  });
+      if (connection === "open") {
+        botStatus = "ready";
+        latestQrDataUrl = "";
+        console.log(`${BOT_NAME} conectado con Baileys (bajo consumo RAM).`);
+        console.log(`Admin Compra Segura: +${ESCROW_ADMIN_PHONE}`);
+        console.log("Comandos activos: !help, !compra, !sospechosos, !reportar, !fiable, !limpiar, !verify");
+        telegramBridge.notifyConnected(getBotPhoneDigits()).catch(() => {});
+        if (!profileConfiguredOnce) {
+          profileConfiguredOnce = true;
+          await configureBotProfile();
+        }
+        await syncAllGroups();
+      }
+
+      if (connection === "close") {
+        const statusCode =
+          lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
+            ? lastDisconnect.error.output.statusCode
+            : 0;
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+        const isConflict = statusCode === 440;
+        botStatus = loggedOut ? "logged_out" : "reconnecting";
+        console.log(`Conexión cerrada (código ${statusCode}). ${loggedOut ? "Sesión cerrada." : "Reconectando..."}`);
+        telegramBridge.notifyDisconnected({ loggedOut, statusCode }).catch(() => {});
+
+        if (loggedOut) {
+          try {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+          } catch (_) {}
+        }
+
+        const delayMs = isConflict ? 10000 : 3500;
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => {
+          startBot().catch((err) => console.error("Error reconectando:", err.message || err));
+        }, delayMs);
+      }
+    });
+  } finally {
+    isStartingBot = false;
+  }
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
@@ -4840,6 +4876,13 @@ setInterval(async () => {
     console.error("[REPORT] Error enviando informe semanal:", err.message || err);
   }
 }, 30 * 60 * 1000);
+
+// 5) Keep-alive self-ping every 4 minutes so Render never sleeps/wipes the active WhatsApp session
+setInterval(() => {
+  const base = getPublicBaseUrl();
+  if (!base || base.includes("localhost")) return;
+  fetch(`${base}/health`).catch(() => {});
+}, 4 * 60 * 1000);
 
 // Flush debounced store writes cleanly on shutdown (Render redeploy/restart)
 process.on("SIGINT", () => {
