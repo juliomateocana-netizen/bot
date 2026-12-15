@@ -497,15 +497,8 @@ function formatPublicProfileCard(targetIdentity, storeObj, groupObj, mentionTag)
   if (sellerTag) {
     lines.push(`🏷️ Rango: *${sellerTag.badge}*`);
   }
-  if (memberRec) {
-    lines.push(
-      memberRec.verifiedGreeting !== false
-        ? `✅ *Cuenta verificada*`
-        : `⏳ *Pendiente de verificación*`
-    );
-    if (memberRec.verified) {
-      lines.push(`🛡️ *Verificado por admins*`);
-    }
+  if (memberRec && memberRec.verified) {
+    lines.push(`🛡️ *Verificado por admins*`);
   }
   lines.push(`🛒 Compras realizadas: *${tradeStats.purchases}*`);
   lines.push(
@@ -1262,6 +1255,60 @@ async function sendPrivateContent(partyOrPhone, content) {
 async function sendPrivateText(partyOrPhone, text) {
   const { jid } = await sendPrivateContent(partyOrPhone, { text });
   return jid;
+}
+
+async function sendPrivateWelcomePackage(memberIdentity, groupId, groupName) {
+  const brandName = getGroupBrandName(store, groupId, groupName);
+  const gCfg = ensureGroupConfig(store, groupId, groupName);
+  const customWelcome = gCfg && gCfg.welcomeMessage ? gCfg.welcomeMessage.trim() : "";
+  const headerLine = customWelcome
+    ? customWelcome.replace(/@user\b/gi, "").replace(/\s{2,}/g, " ").trim()
+    : `👋 *¡Bienvenido/a a ${brandName}!*`;
+
+  const welcomeText = [
+    headerLine,
+    "",
+    `🛡️ *¿Qué hace este bot?*`,
+    `Hacemos de *intermediario seguro* para comprar y vender entradas sin estafas:`,
+    `1️⃣ Pon *!compra @vendedor <precio>* en el grupo.`,
+    `2️⃣ El vendedor nos pasa el *PDF original* y comprobamos que sea real y no esté duplicado.`,
+    `3️⃣ Pagas por Bizum con el concepto del ticket, mandas la captura y al confirmarse recibes el PDF al instante.`,
+    "",
+    `💡 Usa *!help* en el grupo para ver todos los comandos.`
+  ].join("\n");
+
+  const { jid: privateJid } = await enqueueOutgoing(() =>
+    sendPrivateContent(memberIdentity, { text: welcomeText })
+  );
+
+  const tutorialText = [
+    "‼️ *TE ADJUNTO EL VÍDEO TUTORIAL DE COMO SE HACEN LAS COMPRAS-VENTAS EN ESTE GRUPO PARA QUE NADIE SALGA ESTAFADO JAMÁS*",
+    "",
+    "➡️ *Siempre que quieras comprar entradas más baratas por este grupo, siempre hazlo con el bot porque 100% vuestro dinero está seguro y la entrada está más que asegurada y entrega inmediata una vez el pago, que les den a eso de las esperas impertinentes, todo rápido y sencillo.*"
+  ].join("\n");
+
+  try {
+    if (fs.existsSync(TUTORIAL_VIDEO_PATH)) {
+      await enqueueOutgoing(() =>
+        sock.sendMessage(privateJid, {
+          video: { url: TUTORIAL_VIDEO_PATH },
+          mimetype: "video/mp4",
+          caption: tutorialText
+        })
+      );
+    } else {
+      await sendText(privateJid, tutorialText);
+    }
+  } catch (err) {
+    console.error("Error enviando tutorial.mp4 por privado:", err.message || err);
+    await sendText(privateJid, tutorialText);
+  }
+
+  await sendText(
+    privateJid,
+    `📸 *(Opcional)* Si quieres, respóndeme con tu *@instagram* (ej: \`@tu_usuario\`) para dejar tu perfil registrado en *${brandName}*.`
+  );
+  console.log(`[BIENVENIDA PRIVADA OK] grupo="${groupName}" -> ${privateJid}`);
 }
 
 async function sendPrivatePoll(partyOrPhone, name, values) {
@@ -2307,81 +2354,22 @@ async function handlePrivateMessage(rawMsg) {
   const first = tokens[0] ? tokens[0].toLowerCase() : "";
   const maybeId = tokens[1] ? tokens[1].toUpperCase().replace(/^#/, "") : "";
 
-  // 0) Unlock new group member when they say "hola" (or greeting) privately to the bot — bulletproof
+  // 0) Friendly response when a user greets the bot privately (no verification gate)
   const isGreetingMsg = Boolean(body && (/^(hola+|hoola+|ola+|holi+|buenas|buenos|hey|hi)\b/i.test(body) || /\bhola+\b/i.test(body)));
   if (isGreetingMsg) {
     updateUserProfile(store, sender, { greetedAt: Date.now(), device: detectedDevice });
-    const unlockedList = unlockMemberGreeting(store, sender);
+    unlockMemberGreeting(store, sender);
     saveStore(store);
 
-    if (unlockedList.length > 0) {
-      // Edit the group welcome message in place to "✅ ¡Bienvenido/a @user!"
-      for (const item of unlockedList) {
-        if (item.welcomeMsg && item.welcomeMsg.key) {
-          try {
-            const mentionJid = item.welcomeMsg.mentionJid || sender.rawId;
-            await sock.sendMessage(item.groupId, {
-              text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
-              mentions: mentionJid ? [mentionJid] : [],
-              edit: item.welcomeMsg.key
-            });
-          } catch (err) {
-            console.error("No se pudo editar el mensaje de bienvenida:", err.message || err);
-          }
-        }
-      }
-
-      const groupNames = unlockedList.map((u) => u.groupName).join(", ");
-      await sendText(
-        senderJid,
-        [
-          `✅ *¡Verificado/a!* Ya puedes escribir en *${groupNames}*.`,
-          "",
-          `🛡️ *¿Qué hace este bot?*`,
-          `Hacemos de *intermediario seguro* para comprar y vender entradas sin estafas:`,
-          `1️⃣ Pon *!compra @vendedor <precio>* en el grupo.`,
-          `2️⃣ El vendedor nos pasa el *PDF original* y comprobamos que sea real y no esté duplicado.`,
-          `3️⃣ Pagas por Bizum con el concepto del ticket, mandas la captura y al confirmarse recibes el PDF al instante.`,
-          "",
-          `💡 Usa *!help* en el grupo para ver todos los comandos.`
-        ].join("\n")
-      );
-
-      const tutorialText = [
-        "‼️ *TE ADJUNTO EL VÍDEO TUTORIAL DE COMO SE HACEN LAS COMPRAS-VENTAS EN ESTE GRUPO PARA QUE NADIE SALGA ESTAFADO JAMÁS*",
-        "",
-        "➡️ *Siempre que quieras comprar entradas más baratas por este grupo, siempre hazlo con el bot porque 100% vuestro dinero está seguro y la entrada está más que asegurada y entrega inmediata una vez el pago, que les den a eso de las esperas impertinentes, todo rápido y sencillo.*"
-      ].join("\n");
-
-      try {
-        if (fs.existsSync(TUTORIAL_VIDEO_PATH)) {
-          await sock.sendMessage(senderJid, {
-            video: { url: TUTORIAL_VIDEO_PATH },
-            mimetype: "video/mp4",
-            caption: tutorialText
-          });
-        } else {
-          await sendText(senderJid, tutorialText);
-        }
-      } catch (err) {
-        console.error("Error enviando tutorial.mp4:", err.message || err);
-        await sendText(senderJid, tutorialText);
-      }
-
-      // Optional Instagram registration message
-      await sendText(
-        senderJid,
-        `📸 *(Opcional)* Si quieres, respóndeme con tu *@instagram* (ej: \`@tu_usuario\`) para dejar tu perfil registrado en *${groupNames}*.`
-      );
-      return;
-    }
-
-    // Even if not found in pending list (e.g. LID mismatch or said Hola before joining), still confirm verified!
     const hasOpenEscrow = getActiveEscrowsForUser(store, sender).length > 0;
     if (!hasOpenEscrow) {
       await sendText(
         senderJid,
-        `✅ *¡Verificado/a!* Ya puedes escribir libremente en el grupo.\n📸 *(Opcional)* Puedes enviarme tu *@instagram* (ej: \`@tu_usuario\`) para dejarlo registrado.`
+        [
+          `👋 *¡Hola!* Soy el bot intermediario del grupo.`,
+          `💡 Usa *!help* en el grupo para ver todos los comandos o *!compra @vendedor <precio>* para comprar una entrada de forma segura.`,
+          `📸 *(Opcional)* Si quieres, respóndeme con tu *@instagram* (ej: \`@tu_usuario\`) para dejarlo registrado en tu perfil.`
+        ].join("\n")
       );
       return;
     }
@@ -3076,62 +3064,19 @@ async function handleGroupMessage(rawMsg) {
     (sender.phone && groupObjBefore.members[sender.phone])
   );
 
-  // If the group was already synced and this user was not registered yet, treat them as a new member
+  // If the group was already synced and this user was not registered yet, register them as a member
   if (!existedBefore && groupObjBefore.syncedOnce && !isSenderAdminInMeta(meta, sender)) {
     upsertMember(store, groupId, groupName, sender, {
       timestamp: Date.now(),
       exactJoin: true,
       joinType: "join",
-      requireGreeting: true
+      requireGreeting: false
     });
   }
 
-  const senderRecord = recordMessageActivity(store, groupId, groupName, sender, Date.now());
+  recordMessageActivity(store, groupId, groupName, sender, Date.now());
   updateUserProfile(store, sender, { device: detectDeviceLabel(rawMsg.key && rawMsg.key.id) });
   saveStore(store);
-
-  // Enforce greeting verification for newly joined members (admins are exempt)
-  if (senderRecord && senderRecord.verifiedGreeting === false && !isSenderAdminInMeta(meta, sender)) {
-    // Safety net: if user already said "Hola" privately (greetedAt in userProfiles), auto-unlock them now!
-    const existingProfile = findUserProfile(store, "", sender);
-    if (existingProfile && existingProfile.profile && existingProfile.profile.greetedAt) {
-      senderRecord.verifiedGreeting = true;
-      const welcomeMsg = senderRecord.welcomeMsg;
-      delete senderRecord.welcomeMsg;
-      saveStore(store);
-      if (welcomeMsg && welcomeMsg.key) {
-        try {
-          const mentionJid = welcomeMsg.mentionJid || participantJid || sender.rawId;
-          await sock.sendMessage(groupId, {
-            text: `✅ ¡Bienvenido/a @${jidUser(mentionJid)}!`,
-            mentions: mentionJid ? [mentionJid] : [],
-            edit: welcomeMsg.key
-          });
-        } catch (_) {}
-      }
-    } else {
-      try {
-        await sock.sendMessage(groupId, { delete: rawMsg.key });
-        console.log(`[AUTO-DELETE] Mensaje borrado de usuario no verificado: ${sender.key}`);
-      } catch (err) {
-        console.error("No se pudo borrar mensaje de usuario no verificado:", err.message || err);
-      }
-
-      const remindKey = `${groupId}:${sender.key}`;
-      const lastRemind = lastGreetingRemindByUser.get(remindKey) || 0;
-      if (Date.now() - lastRemind >= GREETING_REMIND_COOLDOWN_MS) {
-        lastGreetingRemindByUser.set(remindKey, Date.now());
-        const botPhone = getBotPhoneDigits();
-        const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=Hola` : "";
-        const mentionJid = participantJid || sender.rawId;
-        await sock.sendMessage(groupId, {
-          text: `🔒 @${jidUser(mentionJid)}, antes de escribir en el grupo envíame *Hola* por privado.${waLink}`,
-          mentions: mentionJid ? [mentionJid] : []
-        });
-      }
-      return;
-    }
-  }
 
   // Non-command group messages -> Matchmaker (compro <-> vendo) only (no public risk warnings in group)
   if (!body.startsWith("!")) {
@@ -3955,31 +3900,24 @@ async function startBot() {
             exactJoin: true,
             joinType: addedByOther ? "add" : "invite",
             invitedBy: addedByOther ? authorIdentity.key : "",
-            requireGreeting: true
+            requireGreeting: false
           });
 
           if (addedByOther) {
             recordInvite(store, groupId, groupName, authorIdentity, memberIdentity.key, Date.now());
           }
 
-          // Ask new member to say "Hola" privately to unlock group chat (supports custom welcomeMessage per group)
-          if (memberRecord && memberRecord.verifiedGreeting === false) {
-            const botPhone = getBotPhoneDigits();
-            const waLink = botPhone ? `\n👉 https://wa.me/${botPhone}?text=Hola` : "";
-            const gCfg = ensureGroupConfig(store, groupId, groupName);
-            const customWelcome = gCfg && gCfg.welcomeMessage ? gCfg.welcomeMessage.trim() : "";
-            const welcomeText = customWelcome
-              ? `${customWelcome.replace(/@user\b/gi, `@${jidUser(pJid)}`)}\n🔒 Envíame *Hola* por privado para poder escribir.${waLink}`
-              : `👋 ¡Bienvenido/a @${jidUser(pJid)}!\n🔒 Para poder escribir en el grupo, envíame primero *Hola* por privado.${waLink}`;
-            const sentWelcome = await sock.sendMessage(groupId, {
-              text: welcomeText,
-              mentions: [pJid]
-            });
-            if (sentWelcome && sentWelcome.key) {
-              memberRecord.welcomeMsg = {
-                key: sentWelcome.key,
-                mentionJid: pJid
-              };
+          // Send welcome message + tutorial video + IG prompt directly in private chat (no public group welcome or verification gate)
+          const botPhone = getBotPhoneDigits();
+          const isBotSelf = Boolean(
+            (botPhone && memberIdentity.phone && phonesMatch(memberIdentity.phone, botPhone)) ||
+            (sock && sock.user && sock.user.id && jidUser(pJid) === jidUser(sock.user.id))
+          );
+          if (!isBotSelf && isGroupEnabled(groupId)) {
+            try {
+              await sendPrivateWelcomePackage(memberIdentity, groupId, groupName);
+            } catch (err) {
+              console.error(`Error enviando bienvenida privada a ${memberIdentity.key}:`, err.message || err);
             }
           }
 
