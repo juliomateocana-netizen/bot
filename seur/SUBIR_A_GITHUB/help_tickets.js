@@ -354,10 +354,11 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
     .active-controls.visible { display: flex; }
     .ios-grid {
       width: 100%;
+      max-width: 240px;
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(2, 1fr);
       justify-items: center;
-      gap: 14px;
+      gap: 24px;
     }
 
     .ptt-pill {
@@ -462,28 +463,9 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
       <span id="pttLabel">Pulsar para hablar</span>
     </button>
 
-    <!-- Active iPhone call controls (voice only, zero text chat box) -->
+    <!-- Active iPhone call controls (no mute button, pure human voice) -->
     <div class="active-controls" id="callActions">
       <div class="ios-grid">
-        <div class="ios-btn-col">
-          <button class="ios-circle" id="micBtn" type="button" aria-label="Silenciar micrófono">
-            <svg id="micIconOn" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-              <line x1="12" y1="19" x2="12" y2="22"/>
-            </svg>
-            <svg id="micIconOff" style="display:none" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="2" y1="2" x2="22" y2="22"/>
-              <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/>
-              <path d="M5 10v2a7 7 0 0 0 12 5"/>
-              <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/>
-              <path d="M9 9v3a3 3 0 0 0 5.12 2.12"/>
-              <line x1="12" y1="19" x2="12" y2="22"/>
-            </svg>
-          </button>
-          <span class="ios-label" id="micLabel">Silenciar</span>
-        </div>
-
         <div class="ios-btn-col">
           <button class="ios-circle" id="repeatBtn" type="button" aria-label="Repetir respuesta">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -543,10 +525,6 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
       const startBtn = document.getElementById("startBtn");
       const declineBtn = document.getElementById("declineBtn");
       const callActions = document.getElementById("callActions");
-      const micBtn = document.getElementById("micBtn");
-      const micIconOn = document.getElementById("micIconOn");
-      const micIconOff = document.getElementById("micIconOff");
-      const micLabel = document.getElementById("micLabel");
       const repeatBtn = document.getElementById("repeatBtn");
       const speakerBtn = document.getElementById("speakerBtn");
       const spkIconOn = document.getElementById("spkIconOn");
@@ -565,7 +543,6 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
 
       let callActive = false;
       let callEnded = false;
-      let micEnabled = true;
       let speakerEnabled = true;
       let isBusy = false;
       let startedAt = 0;
@@ -573,6 +550,7 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
       let lastSpokenPayload = null;
       let audioCtx = null;
       let activeSourceNode = null;
+      let currentAudioUrl = "";
       let recognitionStartedOnce = false;
       let recognitionFallbackTimer = null;
 
@@ -602,13 +580,6 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
         timerEl.textContent = mm + ":" + ss;
       }
 
-      function syncMicUi() {
-        micBtn.classList.toggle("toggled", !micEnabled);
-        micIconOn.style.display = micEnabled ? "block" : "none";
-        micIconOff.style.display = micEnabled ? "none" : "block";
-        micLabel.textContent = micEnabled ? "Silenciar" : "Silenciado";
-      }
-
       function syncSpeakerUi() {
         speakerBtn.classList.toggle("toggled", speakerEnabled);
         spkIconOn.style.display = speakerEnabled ? "block" : "none";
@@ -624,53 +595,6 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
           botAudio.pause();
           botAudio.currentTime = 0;
         } catch (_) {}
-        if ("speechSynthesis" in window) {
-          try { window.speechSynthesis.cancel(); } catch (_) {}
-        }
-      }
-
-      function pickBestSpanishVoice() {
-        if (!("speechSynthesis" in window)) return null;
-        const voices = window.speechSynthesis.getVoices() || [];
-        const esVoices = voices.filter((v) => /^es/i.test(v.lang));
-        return (
-          esVoices.find((v) => /premium|enhanced|siri|natural|neural|google/i.test(v.name) && /es-ES/i.test(v.lang)) ||
-          esVoices.find((v) => /premium|enhanced|siri|natural|neural|google/i.test(v.name)) ||
-          esVoices.find((v) => /m[oó]nica|marisol|luciana|paulina|helena|laura/i.test(v.name)) ||
-          esVoices.find((v) => /^es-ES/i.test(v.lang)) ||
-          esVoices[0] ||
-          null
-        );
-      }
-
-      function speakFallbackText(text, onDone) {
-        if (!speakerEnabled || !("speechSynthesis" in window) || !text) {
-          if (onDone) onDone();
-          return;
-        }
-        let finished = false;
-        const doneOnce = () => {
-          if (finished) return;
-          finished = true;
-          clearTimeout(guardTimer);
-          if (onDone) onDone();
-        };
-        const guardTimer = setTimeout(doneOnce, Math.min(25000, Math.max(5000, text.length * 120)));
-        try {
-          window.speechSynthesis.cancel();
-          const utter = new SpeechSynthesisUtterance(text);
-          utter.lang = "es-ES";
-          utter.rate = 0.98;
-          utter.pitch = 1.0;
-          const voice = pickBestSpanishVoice();
-          if (voice) utter.voice = voice;
-          setOrbState("speaking", "Hablando");
-          utter.onend = doneOnce;
-          utter.onerror = doneOnce;
-          window.speechSynthesis.speak(utter);
-        } catch (_) {
-          doneOnce();
-        }
       }
 
       function base64ToArrayBuffer(b64) {
@@ -680,56 +604,81 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
         return bytes.buffer;
       }
 
-      function playResponseVoice({ audioBase64, audioMime, spokenText }, onDone) {
-        lastSpokenPayload = { audioBase64, audioMime, spokenText };
-        if (!speakerEnabled) {
+      // Plays ONLY the Gemini neural human voice WAV (never falls back to robotic browser speechSynthesis)
+      function playHumanVoice({ audioBase64, audioMime }, onDone) {
+        if (audioBase64) {
+          lastSpokenPayload = { audioBase64, audioMime };
+        }
+        if (!speakerEnabled || !audioBase64) {
           if (onDone) onDone();
           return;
         }
-        if (audioBase64) {
-          const ctx = ensureAudioContext();
-          if (ctx) {
-            let doneCalled = false;
-            const finish = () => {
-              if (doneCalled) return;
-              doneCalled = true;
-              activeSourceNode = null;
-              if (onDone) onDone();
-            };
-            try {
-              stopAllAudio();
-              const arrBuf = base64ToArrayBuffer(audioBase64);
-              ctx.decodeAudioData(
-                arrBuf.slice(0),
-                (decoded) => {
-                  if (!callActive || callEnded || !speakerEnabled) {
-                    finish();
-                    return;
-                  }
-                  const src = ctx.createBufferSource();
-                  src.buffer = decoded;
-                  src.connect(ctx.destination);
-                  activeSourceNode = src;
-                  setOrbState("speaking", "Hablando");
-                  const watchdog = setTimeout(finish, Math.ceil((decoded.duration || 10) * 1000) + 2500);
-                  src.onended = () => {
-                    clearTimeout(watchdog);
-                    finish();
-                  };
-                  src.start(0);
-                },
-                () => {
-                  if (!doneCalled) {
-                    doneCalled = true;
-                    speakFallbackText(spokenText, onDone);
-                  }
+        let doneCalled = false;
+        const finish = () => {
+          if (doneCalled) return;
+          doneCalled = true;
+          activeSourceNode = null;
+          botAudio.onended = null;
+          botAudio.onerror = null;
+          if (onDone) onDone();
+        };
+
+        const ctx = ensureAudioContext();
+        if (ctx) {
+          try {
+            stopAllAudio();
+            const arrBuf = base64ToArrayBuffer(audioBase64);
+            ctx.decodeAudioData(
+              arrBuf.slice(0),
+              (decoded) => {
+                if (!callActive || callEnded || !speakerEnabled) {
+                  finish();
+                  return;
                 }
-              );
-              return;
-            } catch (_) {}
-          }
+                const src = ctx.createBufferSource();
+                src.buffer = decoded;
+                src.connect(ctx.destination);
+                activeSourceNode = src;
+                setOrbState("speaking", "Hablando");
+                const watchdog = setTimeout(finish, Math.ceil((decoded.duration || 10) * 1000) + 2000);
+                src.onended = () => {
+                  clearTimeout(watchdog);
+                  finish();
+                };
+                src.start(0);
+              },
+              () => {
+                // Fallback to HTML5 <audio> playing the exact same human WAV
+                playHtmlAudioWav(audioBase64, audioMime, finish);
+              }
+            );
+            return;
+          } catch (_) {}
         }
-        speakFallbackText(spokenText, onDone);
+        playHtmlAudioWav(audioBase64, audioMime, finish);
+      }
+
+      function playHtmlAudioWav(audioBase64, audioMime, onDone) {
+        try {
+          stopAllAudio();
+          if (currentAudioUrl) {
+            URL.revokeObjectURL(currentAudioUrl);
+            currentAudioUrl = "";
+          }
+          const buf = base64ToArrayBuffer(audioBase64);
+          currentAudioUrl = URL.createObjectURL(new Blob([buf], { type: audioMime || "audio/wav" }));
+          botAudio.src = currentAudioUrl;
+          setOrbState("speaking", "Hablando");
+          const watchdog = setTimeout(onDone, 22000);
+          botAudio.onended = () => { clearTimeout(watchdog); onDone(); };
+          botAudio.onerror = () => { clearTimeout(watchdog); onDone(); };
+          const p = botAudio.play();
+          if (p && typeof p.catch === "function") {
+            p.catch(() => { clearTimeout(watchdog); onDone(); });
+          }
+        } catch (_) {
+          onDone();
+        }
       }
 
       function enablePttFallback(msg) {
@@ -738,7 +687,7 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
       }
 
       function startListening() {
-        if (!callActive || callEnded || !micEnabled || isBusy) return;
+        if (!callActive || callEnded || isBusy) return;
         if (!SpeechRecognition) {
           enablePttFallback("Pulsa el botón para hablar");
           return;
@@ -778,13 +727,13 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
                 enablePttFallback("Pulsa el botón para hablar");
                 return;
               }
-              if (callActive && !isBusy && micEnabled) {
-                setTimeout(startListening, 700);
+              if (callActive && !isBusy) {
+                setTimeout(startListening, 600);
               }
             };
             recognition.onend = () => {
-              if (callActive && !isBusy && micEnabled) {
-                setTimeout(startListening, 350);
+              if (callActive && !isBusy) {
+                setTimeout(startListening, 120);
               }
             };
           }
@@ -840,28 +789,25 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
           const { status, data } = await fetchJsonWithTimeout(
             "/api/call/" + encodeURIComponent(TOKEN) + "/message",
             { text: clean },
-            28000
+            32000
           );
           if (status === 410 || (data && data.closed)) {
             finishCallUi("El ticket de ayuda ya está cerrado", true);
             return;
           }
-          const spokenText = (data && (data.spokenText || data.reply)) || "Lo siento, no pude responder ahora mismo. Intenta preguntarme de nuevo.";
-          playResponseVoice({
+          playHumanVoice({
             audioBase64: data && data.audioBase64,
-            audioMime: data && data.audioMime,
-            spokenText
+            audioMime: data && data.audioMime
           }, () => {
             isBusy = false;
             if (callActive && !callEnded) {
-              if (micEnabled) startListening();
-              else setOrbState("", "Micrófono silenciado");
+              startListening();
             }
           });
         } catch (_) {
           isBusy = false;
           setOrbState("", "Error de conexión. Habla de nuevo.");
-          if (micEnabled) setTimeout(startListening, 1000);
+          setTimeout(startListening, 900);
         }
       }
 
@@ -913,17 +859,15 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
           const { status, data } = await fetchJsonWithTimeout(
             "/api/call/" + encodeURIComponent(TOKEN) + "/audio",
             { audioBase64: b64, mimeType: blob.type || "audio/webm" },
-            30000
+            35000
           );
           if (status === 410 || (data && data.closed)) {
             finishCallUi("El ticket de ayuda ya está cerrado", true);
             return;
           }
-          const spokenText = (data && (data.spokenText || data.reply)) || "No pude entender el audio. Intenta hablar de nuevo.";
-          playResponseVoice({
+          playHumanVoice({
             audioBase64: data && data.audioBase64,
-            audioMime: data && data.audioMime,
-            spokenText
+            audioMime: data && data.audioMime
           }, () => {
             isBusy = false;
             setOrbState("", "Pulsa el botón para hacer otra pregunta");
@@ -969,7 +913,22 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
         }
       }
 
+      // Request microphone permission BEFORE entering the call
       startBtn.addEventListener("click", async () => {
+        if (callActive || callEnded) return;
+        ensureAudioContext();
+
+        if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
+          setOrbState("thinking", "Solicitando permiso de micrófono");
+          try {
+            const permStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            permStream.getTracks().forEach((t) => t.stop());
+          } catch (_) {
+            setOrbState("", "Permite el micrófono para entrar a la llamada");
+            return;
+          }
+        }
+
         callActive = true;
         startedAt = Date.now();
         isBusy = true;
@@ -979,46 +938,36 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
         if (!SpeechRecognition) {
           pttBtn.classList.add("visible");
         }
-        syncMicUi();
         syncSpeakerUi();
         updateTimer();
         timerInterval = setInterval(updateTimer, 1000);
         setOrbState("thinking", "Conectando");
 
-        // Unlock Web Audio API permanently inside the user's tap gesture (critical for iOS Safari)
-        ensureAudioContext();
-
-        const fallbackGreeting = "Hola, soy el asistente de " + BOT_NAME + ". ¿En qué te puedo ayudar con el bot?";
-        let greetingPayload = { spokenText: fallbackGreeting };
         try {
           const { status, data } = await fetchJsonWithTimeout(
             "/api/call/" + encodeURIComponent(TOKEN) + "/greeting",
             {},
-            6500
+            22000
           );
           if (status === 410 || (data && data.closed)) {
             finishCallUi("El ticket de ayuda ya está cerrado", true);
             return;
           }
-          if (data && data.ok) {
-            greetingPayload = {
+          if (!callActive || callEnded) return;
+          if (data && data.ok && data.audioBase64) {
+            playHumanVoice({
               audioBase64: data.audioBase64,
-              audioMime: data.audioMime,
-              spokenText: data.spokenText || fallbackGreeting
-            };
+              audioMime: data.audioMime
+            }, () => {
+              isBusy = false;
+              if (callActive && !callEnded) startListening();
+            });
+            return;
           }
-        } catch (_) {
-          // Timeout or transient network hiccup -> start immediately with local Spanish voice so call NEVER hangs
-        }
+        } catch (_) {}
 
-        if (!callActive || callEnded) return;
-        playResponseVoice(greetingPayload, () => {
-          isBusy = false;
-          if (callActive && !callEnded) {
-            if (micEnabled) startListening();
-            else setOrbState("", "Micrófono silenciado");
-          }
-        });
+        isBusy = false;
+        if (callActive && !callEnded) startListening();
       });
 
       declineBtn.addEventListener("click", () => {
@@ -1026,24 +975,13 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
         finishCallUi("Llamada cancelada", true);
       });
 
-      micBtn.addEventListener("click", () => {
-        micEnabled = !micEnabled;
-        syncMicUi();
-        if (micEnabled) {
-          startListening();
-        } else {
-          stopListening();
-          setOrbState("", "Micrófono silenciado");
-        }
-      });
-
       repeatBtn.addEventListener("click", () => {
         if (!callActive || callEnded || isBusy || !lastSpokenPayload) return;
         isBusy = true;
         stopListening();
-        playResponseVoice(lastSpokenPayload, () => {
+        playHumanVoice(lastSpokenPayload, () => {
           isBusy = false;
-          if (callActive && !callEnded && micEnabled) startListening();
+          if (callActive && !callEnded) startListening();
         });
       });
 
@@ -1065,10 +1003,6 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
       window.addEventListener("pagehide", () => {
         if (callActive && !callEnded) notifyHangup(true);
       });
-
-      if ("speechSynthesis" in window) {
-        window.speechSynthesis.onvoiceschanged = () => {};
-      }
     })();
   </script>
 </body>
@@ -1252,7 +1186,7 @@ function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBase
         const baseUrl = String(getPublicBaseUrl() || "").replace(/\/+$/, "");
         const callUrl = `${baseUrl}/call/${token}`;
 
-        // Pre-warm neural greeting audio in the background so tapping "Aceptar" connects instantly!
+        // Pre-warm human neural voice greeting in background so accepting the call is instant
         const warmGreeting = `Hola, soy el asistente de ${getBotName()}. ¿En qué te puedo ayudar con el bot?`;
         synthesizeHumanSpeechWav(warmGreeting, { cacheKey: `greet:${getBotName()}` }).catch(() => {});
 

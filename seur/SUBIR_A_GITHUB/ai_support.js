@@ -107,12 +107,12 @@ function buildSystemInstruction(botName, { voiceMode = false } = {}) {
   const safeName = String(botName || "Masa Universitaria Bot").trim();
   const styleLines = voiceMode
     ? [
-        `ESTILO DE RESPUESTA (LLAMADA DE VOZ):`,
+        `ESTILO DE RESPUESTA (LLAMADA DE VOZ — RÁPIDO Y NATURAL):`,
         `- Estás hablando por voz en una llamada telefónica de soporte.`,
-        `- Responde siempre en español natural, cercano y claro, en 1 a 3 frases cortas (máximo ~50 palabras).`,
+        `- Responde siempre en español natural, cercano y directo, en 1 o 2 frases muy cortas (máximo 35 palabras).`,
         `- NO uses emojis, asteriscos, comillas invertidas ni listas con viñetas porque tu respuesta se leerá en voz alta.`,
-        `- Cuando menciones un comando, dilo de forma natural (por ejemplo: "exclamación compra arroba vendedor" o "el comando compra").`,
-        `- Si el usuario tiene un problema real con un pago concreto, una disputa o algo que requiera revisión humana, indícale que contacte con un administrador del grupo.`
+        `- Cuando menciones un comando, dilo de forma natural (por ejemplo: "el comando compra arroba vendedor").`,
+        `- Si el usuario tiene un problema real con un pago concreto o disputa, indícale que contacte con un administrador del grupo.`
       ]
     : [
         `ESTILO DE RESPUESTA (CHAT DE WHATSAPP):`,
@@ -335,7 +335,7 @@ async function askBotSupportAI({ userKey, userText, botName, voiceMode = false }
     reply = await invokeGeminiWithFallback({
       systemInstruction,
       contents,
-      maxOutputTokens: voiceMode ? 240 : 420
+      maxOutputTokens: voiceMode ? 90 : 420
     });
   } catch (err) {
     console.error("[AI] Error llamando a Gemini:", err.message || err);
@@ -415,7 +415,7 @@ async function askBotSupportAudioAI({ userKey, audioBase64, mimeType, botName })
     reply = await invokeGeminiWithFallback({
       systemInstruction,
       contents,
-      maxOutputTokens: 240
+      maxOutputTokens: 90
     });
   } catch (err) {
     console.error("[AI] Error llamando a Gemini (audio):", err.message || err);
@@ -615,7 +615,7 @@ async function synthesizeHumanSpeechWav(text, { cacheKey = "" } = {}) {
             {
               parts: [
                 {
-                  text: `Di esto en español natural, cercano y humano, como en una llamada telefónica real (sin añadir nada extra): ${clean}`
+                  text: clean
                 }
               ]
             }
