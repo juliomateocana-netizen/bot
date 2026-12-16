@@ -581,6 +581,7 @@ function pcm16ToWavBuffer(pcmBuffer, sampleRate = 24000, channels = 1, bitsPerSa
 }
 
 const ttsGreetingCache = new Map();
+const ttsGreetingInFlight = new Map();
 
 /**
  * Generates human-sounding Spanish speech audio (WAV base64) using Gemini native neural TTS.
@@ -595,88 +596,100 @@ async function synthesizeHumanSpeechWav(text, { cacheKey = "" } = {}) {
   if (cacheKey && ttsGreetingCache.has(cacheKey)) {
     return ttsGreetingCache.get(cacheKey);
   }
+  if (cacheKey && ttsGreetingInFlight.has(cacheKey)) {
+    return ttsGreetingInFlight.get(cacheKey);
+  }
 
-  const apiKey = getGeminiApiKey();
-  const ttsModel = (process.env.GEMINI_TTS_MODEL || DEFAULT_TTS_MODEL).trim() || DEFAULT_TTS_MODEL;
-  const ttsVoice = (process.env.GEMINI_TTS_VOICE || DEFAULT_TTS_VOICE).trim() || DEFAULT_TTS_VOICE;
-  const url = `${GEMINI_API_BASE}/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const runPromise = (async () => {
+    const apiKey = getGeminiApiKey();
+    const ttsModel = (process.env.GEMINI_TTS_MODEL || DEFAULT_TTS_MODEL).trim() || DEFAULT_TTS_MODEL;
+    const ttsVoice = (process.env.GEMINI_TTS_VOICE || DEFAULT_TTS_VOICE).trim() || DEFAULT_TTS_VOICE;
+    const url = `${GEMINI_API_BASE}/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              {
-                text: `Di esto en español natural, cercano y humano, como en una llamada telefónica real (sin añadir nada extra): ${clean}`
-              }
-            ]
-          }
-        ],
-        generationConfig: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: ttsVoice
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: `Di esto en español natural, cercano y humano, como en una llamada telefónica real (sin añadir nada extra): ${clean}`
+                }
+              ]
+            }
+          ],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: ttsVoice
+                }
               }
             }
           }
+        }),
+        signal: AbortSignal.timeout(20000)
+      });
+
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const errMsg = (data && data.error && data.error.message) || `Gemini TTS HTTP ${response.status}`;
+        const err = new Error(errMsg);
+        err.status = response.status;
+        if (isQuotaError(err)) {
+          markQuotaExhausted(errMsg);
         }
-      }),
-      signal: AbortSignal.timeout(20000)
-    });
-
-    const data = await response.json().catch(() => null);
-    if (!response.ok) {
-      const errMsg = (data && data.error && data.error.message) || `Gemini TTS HTTP ${response.status}`;
-      const err = new Error(errMsg);
-      err.status = response.status;
-      if (isQuotaError(err)) {
-        markQuotaExhausted(errMsg);
+        console.warn("[AI TTS] Fallback a voz local:", errMsg);
+        return { ok: false, skipped: "tts_error" };
       }
-      console.warn("[AI TTS] Fallback a voz local:", errMsg);
-      return { ok: false, skipped: "tts_error" };
-    }
 
-    const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
-    const audioPart = Array.isArray(parts) ? parts.find((p) => p && p.inlineData && p.inlineData.data) : null;
-    if (!audioPart) {
-      return { ok: false, skipped: "no_audio" };
-    }
-
-    const rawMime = String(audioPart.inlineData.mimeType || "audio/L16;codec=pcm;rate=24000");
-    const rawBuf = Buffer.from(audioPart.inlineData.data, "base64");
-    let finalBuf = rawBuf;
-    let finalMime = rawMime;
-
-    if (/audio\/l16|codec=pcm|audio\/pcm/i.test(rawMime)) {
-      const rateMatch = rawMime.match(/rate=(\d+)/i);
-      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-      finalBuf = pcm16ToWavBuffer(rawBuf, sampleRate, 1, 16);
-      finalMime = "audio/wav";
-    }
-
-    const result = {
-      ok: true,
-      audioBase64: finalBuf.toString("base64"),
-      audioMime: finalMime
-    };
-
-    if (cacheKey) {
-      ttsGreetingCache.set(cacheKey, result);
-      if (ttsGreetingCache.size > 10) {
-        const oldest = ttsGreetingCache.keys().next().value;
-        ttsGreetingCache.delete(oldest);
+      const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+      const audioPart = Array.isArray(parts) ? parts.find((p) => p && p.inlineData && p.inlineData.data) : null;
+      if (!audioPart) {
+        return { ok: false, skipped: "no_audio" };
       }
+
+      const rawMime = String(audioPart.inlineData.mimeType || "audio/L16;codec=pcm;rate=24000");
+      const rawBuf = Buffer.from(audioPart.inlineData.data, "base64");
+      let finalBuf = rawBuf;
+      let finalMime = rawMime;
+
+      if (/audio\/l16|codec=pcm|audio\/pcm/i.test(rawMime)) {
+        const rateMatch = rawMime.match(/rate=(\d+)/i);
+        const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+        finalBuf = pcm16ToWavBuffer(rawBuf, sampleRate, 1, 16);
+        finalMime = "audio/wav";
+      }
+
+      const result = {
+        ok: true,
+        audioBase64: finalBuf.toString("base64"),
+        audioMime: finalMime
+      };
+
+      if (cacheKey) {
+        ttsGreetingCache.set(cacheKey, result);
+        if (ttsGreetingCache.size > 10) {
+          const oldest = ttsGreetingCache.keys().next().value;
+          ttsGreetingCache.delete(oldest);
+        }
+      }
+      return result;
+    } catch (err) {
+      console.warn("[AI TTS] Error generando voz neuronal:", err.message || err);
+      return { ok: false, skipped: "tts_exception" };
+    } finally {
+      if (cacheKey) ttsGreetingInFlight.delete(cacheKey);
     }
-    return result;
-  } catch (err) {
-    console.warn("[AI TTS] Error generando voz neuronal:", err.message || err);
-    return { ok: false, skipped: "tts_exception" };
+  })();
+
+  if (cacheKey) {
+    ttsGreetingInFlight.set(cacheKey, runPromise);
   }
+  return runPromise;
 }
 
 /**

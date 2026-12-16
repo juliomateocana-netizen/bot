@@ -570,8 +570,25 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
       let isBusy = false;
       let startedAt = 0;
       let timerInterval = null;
-      let currentAudioUrl = "";
       let lastSpokenPayload = null;
+      let audioCtx = null;
+      let activeSourceNode = null;
+      let recognitionStartedOnce = false;
+      let recognitionFallbackTimer = null;
+
+      function ensureAudioContext() {
+        try {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return null;
+          if (!audioCtx) audioCtx = new AC();
+          if (audioCtx.state === "suspended") {
+            audioCtx.resume().catch(() => {});
+          }
+          return audioCtx;
+        } catch (_) {
+          return null;
+        }
+      }
 
       function setOrbState(state, text) {
         orbEl.className = "avatar-ring" + (state ? " " + state : "");
@@ -599,6 +616,10 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
       }
 
       function stopAllAudio() {
+        if (activeSourceNode) {
+          try { activeSourceNode.onended = null; activeSourceNode.stop(0); } catch (_) {}
+          activeSourceNode = null;
+        }
         try {
           botAudio.pause();
           botAudio.currentTime = 0;
@@ -612,7 +633,6 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
         if (!("speechSynthesis" in window)) return null;
         const voices = window.speechSynthesis.getVoices() || [];
         const esVoices = voices.filter((v) => /^es/i.test(v.lang));
-        // Prefer natural/neural/enhanced voices on iOS & Android
         return (
           esVoices.find((v) => /premium|enhanced|siri|natural|neural|google/i.test(v.name) && /es-ES/i.test(v.lang)) ||
           esVoices.find((v) => /premium|enhanced|siri|natural|neural|google/i.test(v.name)) ||
@@ -628,6 +648,14 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
           if (onDone) onDone();
           return;
         }
+        let finished = false;
+        const doneOnce = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(guardTimer);
+          if (onDone) onDone();
+        };
+        const guardTimer = setTimeout(doneOnce, Math.min(25000, Math.max(5000, text.length * 120)));
         try {
           window.speechSynthesis.cancel();
           const utter = new SpeechSynthesisUtterance(text);
@@ -637,19 +665,19 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
           const voice = pickBestSpanishVoice();
           if (voice) utter.voice = voice;
           setOrbState("speaking", "Hablando");
-          utter.onend = () => { if (onDone) onDone(); };
-          utter.onerror = () => { if (onDone) onDone(); };
+          utter.onend = doneOnce;
+          utter.onerror = doneOnce;
           window.speechSynthesis.speak(utter);
         } catch (_) {
-          if (onDone) onDone();
+          doneOnce();
         }
       }
 
-      function base64ToBlobUrl(b64, mime) {
+      function base64ToArrayBuffer(b64) {
         const bin = atob(b64);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return URL.createObjectURL(new Blob([bytes], { type: mime || "audio/wav" }));
+        return bytes.buffer;
       }
 
       function playResponseVoice({ audioBase64, audioMime, spokenText }, onDone) {
@@ -659,47 +687,60 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
           return;
         }
         if (audioBase64) {
-          try {
-            stopAllAudio();
-            if (currentAudioUrl) {
-              URL.revokeObjectURL(currentAudioUrl);
-              currentAudioUrl = "";
-            }
-            currentAudioUrl = base64ToBlobUrl(audioBase64, audioMime || "audio/wav");
-            botAudio.src = currentAudioUrl;
-            setOrbState("speaking", "Hablando");
+          const ctx = ensureAudioContext();
+          if (ctx) {
             let doneCalled = false;
             const finish = () => {
               if (doneCalled) return;
               doneCalled = true;
-              botAudio.onended = null;
-              botAudio.onerror = null;
+              activeSourceNode = null;
               if (onDone) onDone();
             };
-            botAudio.onended = finish;
-            botAudio.onerror = () => {
-              if (doneCalled) return;
-              doneCalled = true;
-              speakFallbackText(spokenText, onDone);
-            };
-            const playPromise = botAudio.play();
-            if (playPromise && typeof playPromise.catch === "function") {
-              playPromise.catch(() => {
-                if (doneCalled) return;
-                doneCalled = true;
-                speakFallbackText(spokenText, onDone);
-              });
-            }
-            return;
-          } catch (_) {}
+            try {
+              stopAllAudio();
+              const arrBuf = base64ToArrayBuffer(audioBase64);
+              ctx.decodeAudioData(
+                arrBuf.slice(0),
+                (decoded) => {
+                  if (!callActive || callEnded || !speakerEnabled) {
+                    finish();
+                    return;
+                  }
+                  const src = ctx.createBufferSource();
+                  src.buffer = decoded;
+                  src.connect(ctx.destination);
+                  activeSourceNode = src;
+                  setOrbState("speaking", "Hablando");
+                  const watchdog = setTimeout(finish, Math.ceil((decoded.duration || 10) * 1000) + 2500);
+                  src.onended = () => {
+                    clearTimeout(watchdog);
+                    finish();
+                  };
+                  src.start(0);
+                },
+                () => {
+                  if (!doneCalled) {
+                    doneCalled = true;
+                    speakFallbackText(spokenText, onDone);
+                  }
+                }
+              );
+              return;
+            } catch (_) {}
+          }
         }
         speakFallbackText(spokenText, onDone);
+      }
+
+      function enablePttFallback(msg) {
+        pttBtn.classList.add("visible");
+        setOrbState("", msg || "Pulsa el botón para hablar");
       }
 
       function startListening() {
         if (!callActive || callEnded || !micEnabled || isBusy) return;
         if (!SpeechRecognition) {
-          setOrbState("", "Pulsa el botón para hablar");
+          enablePttFallback("Pulsa el botón para hablar");
           return;
         }
         try {
@@ -711,6 +752,11 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
             recognition.maxAlternatives = 1;
 
             recognition.onstart = () => {
+              recognitionStartedOnce = true;
+              if (recognitionFallbackTimer) {
+                clearTimeout(recognitionFallbackTimer);
+                recognitionFallbackTimer = null;
+              }
               if (callActive && !isBusy) setOrbState("listening", "Escuchando");
             };
             recognition.onresult = (event) => {
@@ -723,10 +769,13 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
               }
             };
             recognition.onerror = (e) => {
-              if (e && (e.error === "not-allowed" || e.error === "service-not-allowed")) {
-                micEnabled = false;
-                syncMicUi();
-                setOrbState("", "Permiso de micrófono denegado");
+              const errCode = e && e.error ? String(e.error) : "";
+              if (errCode === "not-allowed" || errCode === "service-not-allowed") {
+                enablePttFallback("Permite el micrófono o pulsa para hablar");
+                return;
+              }
+              if (errCode === "audio-capture" || errCode === "network") {
+                enablePttFallback("Pulsa el botón para hablar");
                 return;
               }
               if (callActive && !isBusy && micEnabled) {
@@ -739,13 +788,43 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
               }
             };
           }
+          if (!recognitionStartedOnce && !recognitionFallbackTimer) {
+            recognitionFallbackTimer = setTimeout(() => {
+              if (!recognitionStartedOnce && callActive && !callEnded) {
+                enablePttFallback("Pulsa el botón para hablar");
+              }
+            }, 2500);
+          }
           recognition.start();
-        } catch (_) {}
+        } catch (_) {
+          enablePttFallback("Pulsa el botón para hablar");
+        }
       }
 
       function stopListening() {
+        if (recognitionFallbackTimer) {
+          clearTimeout(recognitionFallbackTimer);
+          recognitionFallbackTimer = null;
+        }
         if (recognition) {
           try { recognition.abort(); } catch (_) {}
+        }
+      }
+
+      async function fetchJsonWithTimeout(url, bodyObj, timeoutMs) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyObj || {}),
+            signal: controller.signal
+          });
+          const data = await resp.json().catch(() => null);
+          return { status: resp.status, data };
+        } finally {
+          clearTimeout(timer);
         }
       }
 
@@ -758,13 +837,12 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
         setOrbState("thinking", "Pensando");
 
         try {
-          const resp = await fetch("/api/call/" + encodeURIComponent(TOKEN) + "/message", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: clean })
-          });
-          const data = await resp.json().catch(() => null);
-          if (resp.status === 410 || (data && data.closed)) {
+          const { status, data } = await fetchJsonWithTimeout(
+            "/api/call/" + encodeURIComponent(TOKEN) + "/message",
+            { text: clean },
+            28000
+          );
+          if (status === 410 || (data && data.closed)) {
             finishCallUi("El ticket de ayuda ya está cerrado", true);
             return;
           }
@@ -782,7 +860,7 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
           });
         } catch (_) {
           isBusy = false;
-          setOrbState("", "Error de conexión. Intenta de nuevo.");
+          setOrbState("", "Error de conexión. Habla de nuevo.");
           if (micEnabled) setTimeout(startListening, 1000);
         }
       }
@@ -791,6 +869,7 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
         if (!callActive || callEnded || isBusy) return;
         if (!isRecordingAudio) {
           try {
+            stopListening();
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             audioChunks = [];
             mediaRecorder = new MediaRecorder(stream);
@@ -806,7 +885,7 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
             pttLabel.textContent = "Detener y enviar";
             setOrbState("listening", "Grabando");
           } catch (_) {
-            setOrbState("", "No se pudo acceder al micrófono");
+            setOrbState("", "Permite el acceso al micrófono");
           }
         } else {
           isRecordingAudio = false;
@@ -831,13 +910,12 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
             reader.onerror = reject;
             reader.readAsDataURL(blob);
           });
-          const resp = await fetch("/api/call/" + encodeURIComponent(TOKEN) + "/audio", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ audioBase64: b64, mimeType: blob.type || "audio/webm" })
-          });
-          const data = await resp.json().catch(() => null);
-          if (resp.status === 410 || (data && data.closed)) {
+          const { status, data } = await fetchJsonWithTimeout(
+            "/api/call/" + encodeURIComponent(TOKEN) + "/audio",
+            { audioBase64: b64, mimeType: blob.type || "audio/webm" },
+            30000
+          );
+          if (status === 410 || (data && data.closed)) {
             finishCallUi("El ticket de ayuda ya está cerrado", true);
             return;
           }
@@ -907,22 +985,21 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
         timerInterval = setInterval(updateTimer, 1000);
         setOrbState("thinking", "Conectando");
 
-        // Unlock HTML5 audio element inside user gesture for iOS Safari
-        try {
-          botAudio.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
-          await botAudio.play().catch(() => {});
-          botAudio.pause();
-        } catch (_) {}
+        // Unlock Web Audio API permanently inside the user's tap gesture (critical for iOS Safari)
+        ensureAudioContext();
 
-        const fallbackGreeting = "Hola, soy el asistente de " + BOT_NAME + ". ¿Qué duda tienes sobre el bot?";
+        const fallbackGreeting = "Hola, soy el asistente de " + BOT_NAME + ". ¿En qué te puedo ayudar con el bot?";
         let greetingPayload = { spokenText: fallbackGreeting };
         try {
-          const resp = await fetch("/api/call/" + encodeURIComponent(TOKEN) + "/greeting", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: "{}"
-          });
-          const data = await resp.json().catch(() => null);
+          const { status, data } = await fetchJsonWithTimeout(
+            "/api/call/" + encodeURIComponent(TOKEN) + "/greeting",
+            {},
+            6500
+          );
+          if (status === 410 || (data && data.closed)) {
+            finishCallUi("El ticket de ayuda ya está cerrado", true);
+            return;
+          }
           if (data && data.ok) {
             greetingPayload = {
               audioBase64: data.audioBase64,
@@ -930,12 +1007,17 @@ function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
               spokenText: data.spokenText || fallbackGreeting
             };
           }
-        } catch (_) {}
+        } catch (_) {
+          // Timeout or transient network hiccup -> start immediately with local Spanish voice so call NEVER hangs
+        }
 
         if (!callActive || callEnded) return;
         playResponseVoice(greetingPayload, () => {
           isBusy = false;
-          if (callActive && !callEnded && micEnabled) startListening();
+          if (callActive && !callEnded) {
+            if (micEnabled) startListening();
+            else setOrbState("", "Micrófono silenciado");
+          }
         });
       });
 
@@ -1170,6 +1252,10 @@ function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBase
         const baseUrl = String(getPublicBaseUrl() || "").replace(/\/+$/, "");
         const callUrl = `${baseUrl}/call/${token}`;
 
+        // Pre-warm neural greeting audio in the background so tapping "Aceptar" connects instantly!
+        const warmGreeting = `Hola, soy el asistente de ${getBotName()}. ¿En qué te puedo ayudar con el bot?`;
+        synthesizeHumanSpeechWav(warmGreeting, { cacheKey: `greet:${getBotName()}` }).catch(() => {});
+
         await sendPrivateMessage(
           ticket.privateJid,
           [
@@ -1272,6 +1358,8 @@ function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBase
       }
 
       scheduleTimeout(ticket);
+      const warmGreeting = `Hola, soy el asistente de ${botName}. ¿En qué te puedo ayudar con el bot?`;
+      synthesizeHumanSpeechWav(warmGreeting, { cacheKey: `greet:${botName}` }).catch(() => {});
       const botPhoneDigits = normalizeDigits(typeof getBotPhone === "function" ? getBotPhone() : "");
       const whatsappUrl = botPhoneDigits ? `https://wa.me/${botPhoneDigits}` : "whatsapp://";
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
