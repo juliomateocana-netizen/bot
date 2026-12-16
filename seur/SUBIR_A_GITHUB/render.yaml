@@ -23,6 +23,12 @@ services:
         value: nebyzzz
       - key: TELEGRAM_ADMIN_CHAT_ID
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_AI_ENABLED
+        value: "true"
       # Si añades un Persistent Disk montado en /data, descomenta esto:
       # - key: DATA_DIR
       #   value: /data

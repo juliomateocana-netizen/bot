@@ -101,6 +101,8 @@ const {
 } = require("./security");
 const { createAdminMenuController } = require("./adminmenu");
 const { createWebAdminHandler } = require("./webadmin");
+const { isGeminiConfigured, isAiAvailable } = require("./ai_support");
+const { createHelpTicketManager } = require("./help_tickets");
 
 const GROUP_NAME_FILTER = (process.env.GROUP_NAME || "").trim().toLowerCase();
 const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS || 3) * 1000;
@@ -193,6 +195,12 @@ const processedMessageIds = new Set(); // Prevent duplicate command processing
 const lidToPhoneCache = new Map(); // lid -> phone digits
 const phoneToLidCache = new Map(); // phone digits -> lid
 
+const helpTicketManager = createHelpTicketManager({
+  sendPrivateMessage: (jid, text) => sendText(jid, text),
+  getBotName: () => BOT_NAME,
+  getPublicBaseUrl
+});
+
 let sock = null;
 let baileysApi = null;
 let botStatus = "starting";
@@ -222,6 +230,12 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Interactive 1-click AI Voice Call for !help tickets (/call/<token> & /api/call/<token>/...)
+  if (urlPath.startsWith("/call/") || urlPath.startsWith("/api/call/")) {
+    const handled = await helpTicketManager.handleCallHttpRequest(req, res, parsedUrl);
+    if (handled) return;
+  }
+
   if (urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(
@@ -231,7 +245,10 @@ const server = http.createServer(async (req, res) => {
         bot: BOT_NAME,
         stripeConfigured: Boolean(getStripeKey()),
         telegramConfigured: Boolean(TELEGRAM_BOT_TOKEN),
-        telegramLinked: Boolean(TELEGRAM_ADMIN_CHAT_ID || (store && store.telegramAdminChatId))
+        telegramLinked: Boolean(TELEGRAM_ADMIN_CHAT_ID || (store && store.telegramAdminChatId)),
+        geminiConfigured: Boolean(isGeminiConfigured()),
+        geminiAvailable: Boolean(isAiAvailable()),
+        activeHelpTickets: helpTicketManager.getActiveTicketCount()
       })
     );
     return;
@@ -531,7 +548,8 @@ function buildHelpText(brandName, { isGroupAdmin = false, isSuper = false } = {}
     `💬 *Por privado con el bot:*`,
     `• \`!estado\` — Ver tus compras activas`,
     `• \`!pagado\` — Avisar de que ya enviaste el Bizum`,
-    `• \`!cancelar\` — Cancelar una compra activa`
+    `• \`!cancelar\` — Cancelar una compra activa`,
+    ...(isAiAvailable() ? [`• \`!cerrar\` — Cerrar tu ticket de ayuda abierto`] : [])
   ];
 
   if (isGroupAdmin || isSuper) {
@@ -2355,6 +2373,8 @@ async function handlePrivateMessage(rawMsg) {
   const maybeId = tokens[1] ? tokens[1].toUpperCase().replace(/^#/, "") : "";
 
   // 0) Friendly response when a user greets the bot privately (no verification gate)
+  //    Skip if the user already has an open !help ticket so the ticket flow handles their message.
+  const hasActiveHelpTicket = Boolean(helpTicketManager.findHelpTicketForUser(sender, senderJid));
   const isGreetingMsg = Boolean(body && (/^(hola+|hoola+|ola+|holi+|buenas|buenos|hey|hi)\b/i.test(body) || /\bhola+\b/i.test(body)));
   if (isGreetingMsg) {
     updateUserProfile(store, sender, { greetedAt: Date.now(), device: detectedDevice });
@@ -2362,15 +2382,15 @@ async function handlePrivateMessage(rawMsg) {
     saveStore(store);
 
     const hasOpenEscrow = getActiveEscrowsForUser(store, sender).length > 0;
-    if (!hasOpenEscrow) {
-      await sendText(
-        senderJid,
-        [
-          `👋 *¡Hola!* Soy el bot intermediario del grupo.`,
-          `💡 Usa *!help* en el grupo para ver todos los comandos o *!compra @vendedor <precio>* para comprar una entrada de forma segura.`,
-          `📸 *(Opcional)* Si quieres, respóndeme con tu *@instagram* (ej: \`@tu_usuario\`) para dejarlo registrado en tu perfil.`
-        ].join("\n")
-      );
+    if (!hasOpenEscrow && !hasActiveHelpTicket) {
+      const greetingLines = [
+        `👋 *¡Hola!* Soy el bot intermediario del grupo.`,
+        isAiAvailable()
+          ? `💡 Usa *!help* (aquí o en el grupo) para ver los comandos y abrir un ticket de ayuda con asistencia IA.`
+          : `💡 Usa *!help* en el grupo para ver todos los comandos o *!compra @vendedor <precio>* para comprar una entrada de forma segura.`,
+        `📸 *(Opcional)* Si quieres, respóndeme con tu *@instagram* (ej: \`@tu_usuario\`) para dejarlo registrado en tu perfil.`
+      ];
+      await sendText(senderJid, greetingLines.join("\n"));
       return;
     }
   }
@@ -2708,7 +2728,7 @@ async function handlePrivateMessage(rawMsg) {
     }
   }
 
-  // 2) !help in private chat
+  // 2) !help in private chat -> send command list + open AI help ticket (Chat / Call)
   if (first === "!help") {
     await sendText(
       senderJid,
@@ -2717,6 +2737,20 @@ async function handlePrivateMessage(rawMsg) {
         isSuper: isSuperAdmin(sender)
       })
     );
+    if (isAiAvailable()) {
+      await helpTicketManager.openHelpTicket({ sender, privateJid: senderJid });
+    }
+    return;
+  }
+
+  // 2b) !cerrar -> close active AI help ticket manually
+  if (first === "!cerrar") {
+    const openTicket = helpTicketManager.findHelpTicketForUser(sender, senderJid);
+    if (openTicket) {
+      await helpTicketManager.closeHelpTicket(openTicket, "manual");
+    } else {
+      await sendText(senderJid, "ℹ️ No tienes ningún ticket de ayuda abierto.");
+    }
     return;
   }
 
@@ -2849,7 +2883,17 @@ async function handlePrivateMessage(rawMsg) {
     }
   }
 
-  if (pendingEscrows.length === 0) return;
+  if (pendingEscrows.length === 0) {
+    // 6) Private-only AI Help Ticket handler (ONLY responds when user opened a ticket via !help, NEVER in groups)
+    if (!isGroupJid(senderJid) && body && isGeminiConfigured()) {
+      await helpTicketManager.handlePrivateTicketMessage({
+        sender,
+        senderJid,
+        body
+      });
+    }
+    return;
+  }
 
   const mediaPart = getMediaPart(rawMsg);
   if (!mediaPart) {
@@ -3127,7 +3171,7 @@ async function handleGroupMessage(rawMsg) {
   // 0. !help
   if (command === "!help") {
     const isAdminHere = isGroupOwnerOrAdmin(groupId, sender) || isSenderAdminInMeta(meta, sender);
-    await replyPrivately(
+    const sentPrivateJid = await replyPrivately(
       rawMsg,
       sender,
       buildHelpText(brandName, {
@@ -3135,6 +3179,9 @@ async function handleGroupMessage(rawMsg) {
         isSuper: isSuperAdmin(sender)
       })
     );
+    if (sentPrivateJid && isAiAvailable()) {
+      await helpTicketManager.openHelpTicket({ sender, privateJid: sentPrivateJid });
+    }
     return;
   }
 
