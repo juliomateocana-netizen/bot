@@ -57,19 +57,55 @@ function renderCallClosedHtml(botName, message) {
 <html lang="es">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0a0a0c" />
   <title>Llamada finalizada — ${safeBot}</title>
   <style>
-    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0b1120; color:#f8fafc; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; text-align:center; }
-    .card { background:#111827; border:1px solid #1f2937; border-radius:24px; padding:32px 24px; max-width:380px; width:100%; box-shadow:0 20px 50px rgba(0,0,0,0.45); }
-    .icon { font-size:48px; margin-bottom:12px; }
-    h1 { font-size:1.3rem; margin:0 0 10px; }
-    p { color:#94a3b8; font-size:0.95rem; line-height:1.5; margin:0; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+      background: radial-gradient(circle at 50% 20%, #1c1f2b 0%, #0a0a0c 72%);
+      color: #ffffff;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      text-align: center;
+    }
+    .card {
+      background: rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(28px);
+      -webkit-backdrop-filter: blur(28px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 28px;
+      padding: 36px 28px;
+      max-width: 360px;
+      width: 100%;
+    }
+    .icon-circle {
+      width: 68px;
+      height: 68px;
+      border-radius: 50%;
+      background: rgba(255, 59, 48, 0.18);
+      color: #ff453a;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0 auto 18px;
+    }
+    h1 { font-size: 1.35rem; font-weight: 600; letter-spacing: -0.02em; margin: 0 0 10px; }
+    p { color: rgba(255, 255, 255, 0.68); font-size: 0.94rem; line-height: 1.5; margin: 0; }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="icon">📞</div>
+    <div class="icon-circle" aria-hidden="true">
+      <svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor">
+        <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.996.996 0 0 1 0-1.41C3.37 8.77 7.46 7 12 7s8.63 1.77 11.71 4.67c.39.39.39 1.02 0 1.41l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.1-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/>
+      </svg>
+    </div>
     <h1>Llamada finalizada</h1>
     <p>${safeMsg}</p>
   </div>
@@ -86,236 +122,483 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
 <html lang="es">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
-  <title>Llamada de Soporte — ${safeBot}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1017" />
+  <title>${safeBot} — Llamada</title>
   <style>
-    * { box-sizing: border-box; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { height: 100%; margin: 0; }
     body {
-      margin: 0;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at top, #172554 0%, #0b1120 65%);
-      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+      background:
+        radial-gradient(circle at 20% 15%, rgba(62, 92, 168, 0.42) 0%, transparent 50%),
+        radial-gradient(circle at 80% 30%, rgba(44, 62, 108, 0.38) 0%, transparent 52%),
+        radial-gradient(circle at 50% 85%, rgba(28, 35, 58, 0.65) 0%, transparent 60%),
+        #0b0d12;
+      color: #ffffff;
       min-height: 100dvh;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: space-between;
-      padding: 20px 16px 28px;
+      padding: max(28px, env(safe-area-inset-top)) 24px max(34px, env(safe-area-inset-bottom));
+      overflow: hidden;
     }
-    .header { text-align: center; width: 100%; max-width: 440px; }
-    .badge {
-      display: inline-block;
-      background: rgba(56, 189, 248, 0.16);
-      color: #7dd3fc;
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      border-radius: 999px;
-      padding: 4px 12px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      margin-bottom: 10px;
-    }
-    h1 { font-size: 1.35rem; margin: 0; font-weight: 700; }
-    .timer { color: #94a3b8; font-size: 0.95rem; margin-top: 6px; font-variant-numeric: tabular-nums; }
 
-    .orb-wrap {
+    .top-section {
+      width: 100%;
+      max-width: 390px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      margin-top: 8px;
+    }
+    .call-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.68);
+      letter-spacing: 0.01em;
+      font-variant-numeric: tabular-nums;
+    }
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #30d158;
+      display: none;
+    }
+    .live-dot.on { display: inline-block; }
+
+    .caller-name {
+      margin: 6px 0 0;
+      font-size: 1.9rem;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+    }
+    .ticket-sub {
+      margin-top: 6px;
+      font-size: 0.82rem;
+      color: rgba(255, 255, 255, 0.5);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .avatar-stage {
+      position: relative;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      margin: 14px 0;
+      margin: 18px 0 10px;
     }
-    .orb {
-      width: 128px;
-      height: 128px;
+    .avatar-ring {
+      position: relative;
+      width: 112px;
+      height: 112px;
       border-radius: 50%;
-      background: linear-gradient(135deg, #2563eb, #06b6d4);
+      background: linear-gradient(160deg, rgba(255,255,255,0.18), rgba(255,255,255,0.06));
+      border: 1px solid rgba(255,255,255,0.18);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 46px;
-      box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.55);
-      transition: transform 0.25s ease, background 0.3s ease;
+      color: #ffffff;
+      transition: transform 0.25s ease, box-shadow 0.3s ease;
     }
-    .orb.listening {
-      background: linear-gradient(135deg, #16a34a, #22c55e);
-      animation: pulse 1.5s infinite;
+    .avatar-ring.listening {
+      box-shadow: 0 0 0 0 rgba(48, 209, 88, 0.45);
+      animation: iosPulseGreen 1.6s infinite;
     }
-    .orb.thinking {
-      background: linear-gradient(135deg, #d97706, #f59e0b);
-      animation: pulse 1s infinite;
+    .avatar-ring.thinking {
+      box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.32);
+      animation: iosPulseSoft 1.15s infinite;
     }
-    .orb.speaking {
-      background: linear-gradient(135deg, #2563eb, #38bdf8);
-      animation: pulse 1.1s infinite;
+    .avatar-ring.speaking {
+      box-shadow: 0 0 0 0 rgba(10, 132, 255, 0.5);
+      animation: iosPulseBlue 1.25s infinite;
     }
-    @keyframes pulse {
-      0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.55); transform: scale(1); }
-      70% { box-shadow: 0 0 0 26px rgba(56, 189, 248, 0); transform: scale(1.04); }
-      100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); transform: scale(1); }
+    @keyframes iosPulseGreen {
+      0% { box-shadow: 0 0 0 0 rgba(48, 209, 88, 0.45); transform: scale(1); }
+      70% { box-shadow: 0 0 0 26px rgba(48, 209, 88, 0); transform: scale(1.03); }
+      100% { box-shadow: 0 0 0 0 rgba(48, 209, 88, 0); transform: scale(1); }
     }
-    .status {
-      margin-top: 14px;
-      font-size: 0.95rem;
-      color: #cbd5e1;
-      min-height: 22px;
+    @keyframes iosPulseBlue {
+      0% { box-shadow: 0 0 0 0 rgba(10, 132, 255, 0.5); transform: scale(1); }
+      70% { box-shadow: 0 0 0 26px rgba(10, 132, 255, 0); transform: scale(1.03); }
+      100% { box-shadow: 0 0 0 0 rgba(10, 132, 255, 0); transform: scale(1); }
+    }
+    @keyframes iosPulseSoft {
+      0% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.28); transform: scale(1); }
+      70% { box-shadow: 0 0 0 22px rgba(255, 255, 255, 0); transform: scale(1.02); }
+      100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0); transform: scale(1); }
+    }
+
+    .wave-bars {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 36px;
+    }
+    .wave-bars span {
+      width: 4px;
+      height: 12px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.88);
+      transition: height 0.2s ease;
+    }
+    .avatar-ring.listening .wave-bars span,
+    .avatar-ring.speaking .wave-bars span {
+      animation: waveBounce 0.9s ease-in-out infinite;
+    }
+    .avatar-ring.listening .wave-bars span:nth-child(2),
+    .avatar-ring.speaking .wave-bars span:nth-child(2) { animation-delay: 0.12s; }
+    .avatar-ring.listening .wave-bars span:nth-child(3),
+    .avatar-ring.speaking .wave-bars span:nth-child(3) { animation-delay: 0.24s; }
+    .avatar-ring.listening .wave-bars span:nth-child(4),
+    .avatar-ring.speaking .wave-bars span:nth-child(4) { animation-delay: 0.36s; }
+    .avatar-ring.listening .wave-bars span:nth-child(5),
+    .avatar-ring.speaking .wave-bars span:nth-child(5) { animation-delay: 0.48s; }
+    @keyframes waveBounce {
+      0%, 100% { height: 10px; opacity: 0.6; }
+      50% { height: 34px; opacity: 1; }
+    }
+
+    .status-text {
+      margin-top: 12px;
+      font-size: 0.9rem;
+      color: rgba(255, 255, 255, 0.72);
+      min-height: 20px;
       text-align: center;
     }
 
     .transcript {
       width: 100%;
-      max-width: 440px;
+      max-width: 390px;
       flex: 1;
-      max-height: 30dvh;
+      min-height: 76px;
+      max-height: 26dvh;
       overflow-y: auto;
-      background: rgba(15, 23, 42, 0.65);
-      border: 1px solid rgba(148, 163, 184, 0.16);
-      border-radius: 18px;
+      background: rgba(255, 255, 255, 0.06);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 22px;
       padding: 12px;
-      margin: 10px 0 14px;
-      display: flex;
+      margin: 8px 0 14px;
+      display: none;
       flex-direction: column;
       gap: 8px;
+      scrollbar-width: none;
     }
+    .transcript::-webkit-scrollbar { display: none; }
+    .transcript.visible { display: flex; }
     .msg {
-      padding: 8px 12px;
-      border-radius: 14px;
-      font-size: 0.88rem;
-      line-height: 1.4;
-      max-width: 88%;
+      padding: 9px 13px;
+      border-radius: 18px;
+      font-size: 0.87rem;
+      line-height: 1.38;
+      max-width: 86%;
       word-wrap: break-word;
     }
-    .msg.bot { background: #1e293b; color: #e2e8f0; align-self: flex-start; border-bottom-left-radius: 4px; }
-    .msg.user { background: #1d4ed8; color: #fff; align-self: flex-end; border-bottom-right-radius: 4px; }
+    .msg.bot {
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+      align-self: flex-start;
+      border-bottom-left-radius: 6px;
+    }
+    .msg.user {
+      background: #0a84ff;
+      color: #ffffff;
+      align-self: flex-end;
+      border-bottom-right-radius: 6px;
+    }
 
-    .controls {
+    .bottom-dock {
       width: 100%;
-      max-width: 440px;
+      max-width: 340px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
       align-items: center;
-    }
-    .start-btn {
-      width: 100%;
-      padding: 16px;
-      border: none;
-      border-radius: 16px;
-      background: linear-gradient(135deg, #16a34a, #22c55e);
-      color: #fff;
-      font-size: 1.05rem;
-      font-weight: 700;
-      cursor: pointer;
-      box-shadow: 0 10px 25px rgba(22, 163, 74, 0.35);
-    }
-    .call-actions {
-      display: none;
-      width: 100%;
-      align-items: center;
-      justify-content: center;
       gap: 18px;
     }
-    .round-btn {
-      width: 60px;
-      height: 60px;
+
+    /* Pre-call iPhone answer layout */
+    .precall-actions {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-around;
+      padding: 8px 10px 6px;
+    }
+    .ios-btn-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+    .ios-label {
+      font-size: 0.78rem;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.86);
+      letter-spacing: 0.01em;
+    }
+    .ios-circle {
+      width: 72px;
+      height: 72px;
       border-radius: 50%;
-      border: 1px solid rgba(148, 163, 184, 0.25);
-      background: #1e293b;
-      color: #f8fafc;
-      font-size: 24px;
-      cursor: pointer;
+      border: none;
       display: flex;
       align-items: center;
       justify-content: center;
+      cursor: pointer;
+      color: #ffffff;
+      background: rgba(255, 255, 255, 0.15);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      transition: transform 0.12s ease, background 0.2s ease, color 0.2s ease;
     }
-    .round-btn.active { background: #2563eb; border-color: #60a5fa; }
-    .round-btn.hangup {
-      width: 68px;
-      height: 68px;
-      background: #dc2626;
-      border-color: #ef4444;
-      font-size: 26px;
-      box-shadow: 0 10px 25px rgba(220, 38, 38, 0.45);
+    .ios-circle:active { transform: scale(0.92); }
+    .ios-circle.toggled {
+      background: #ffffff;
+      color: #0b0d12;
     }
-    .ptt-btn {
+    .ios-circle.accept {
+      width: 76px;
+      height: 76px;
+      background: #30d158;
+      color: #ffffff;
+      box-shadow: 0 12px 28px rgba(48, 209, 88, 0.35);
+    }
+    .ios-circle.decline,
+    .ios-circle.hangup {
+      width: 76px;
+      height: 76px;
+      background: #ff3b30;
+      color: #ffffff;
+      box-shadow: 0 12px 28px rgba(255, 59, 48, 0.38);
+    }
+
+    /* Active call iPhone 3-button row + red hangup below */
+    .active-controls {
       display: none;
       width: 100%;
-      padding: 13px;
-      border-radius: 14px;
-      border: 1px solid rgba(56, 189, 248, 0.4);
-      background: #1e293b;
-      color: #f8fafc;
-      font-size: 0.95rem;
-      font-weight: 600;
-      cursor: pointer;
+      flex-direction: column;
+      align-items: center;
+      gap: 22px;
     }
-    .ptt-btn.recording { background: #16a34a; border-color: #4ade80; }
-    .text-fallback {
+    .active-controls.visible { display: flex; }
+    .ios-grid {
+      width: 100%;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      justify-items: center;
+      gap: 14px;
+    }
+
+    .ptt-pill {
+      display: none;
+      width: 100%;
+      padding: 13px 18px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      color: #ffffff;
+      font-size: 0.92rem;
+      font-weight: 500;
+      cursor: pointer;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+    .ptt-pill.visible { display: inline-flex; }
+    .ptt-pill.recording {
+      background: #30d158;
+      border-color: #30d158;
+    }
+
+    .text-bar {
       display: none;
       width: 100%;
       gap: 8px;
+      align-items: center;
+      background: rgba(255, 255, 255, 0.1);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+      padding: 5px 5px 5px 16px;
     }
-    .text-fallback input {
+    .text-bar.visible { display: flex; }
+    .text-bar input {
       flex: 1;
-      padding: 10px 12px;
-      border-radius: 12px;
-      border: 1px solid #334155;
-      background: #0f172a;
-      color: #f8fafc;
-      font-size: 0.9rem;
-    }
-    .text-fallback button {
-      padding: 10px 14px;
-      border-radius: 12px;
       border: none;
-      background: #2563eb;
-      color: #fff;
-      font-weight: 600;
+      outline: none;
+      background: transparent;
+      color: #ffffff;
+      font-size: 0.92rem;
+    }
+    .text-bar input::placeholder { color: rgba(255, 255, 255, 0.48); }
+    .send-icon-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      border: none;
+      background: #0a84ff;
+      color: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       cursor: pointer;
     }
-    .ended-box {
+
+    .ended-card {
       display: none;
-      text-align: center;
-      background: rgba(15, 23, 42, 0.9);
-      border: 1px solid #334155;
-      border-radius: 16px;
-      padding: 18px;
       width: 100%;
+      text-align: center;
+      background: rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 22px;
+      padding: 20px 18px;
     }
+    .ended-card.visible { display: block; }
+    .ended-card strong { font-size: 1rem; font-weight: 600; display: block; }
+    .ended-card p { margin: 6px 0 0; font-size: 0.86rem; color: rgba(255, 255, 255, 0.65); line-height: 1.45; }
   </style>
 </head>
 <body>
-  <div class="header">
-    <div class="badge">🎫 Ticket ${safeTicket}</div>
-    <h1>${safeBot}</h1>
-    <div class="timer" id="timer">Listo para conectar</div>
-  </div>
+  <div class="top-section">
+    <div class="call-meta">
+      <span class="live-dot" id="liveDot"></span>
+      <span id="timer">Llamada de soporte</span>
+    </div>
+    <h1 class="caller-name">${safeBot}</h1>
+    <div class="ticket-sub">Ticket ${safeTicket}</div>
 
-  <div class="orb-wrap">
-    <div class="orb" id="orb">🤖</div>
-    <div class="status" id="status">Pulsa "Iniciar llamada" para hablar con el asistente IA</div>
+    <div class="avatar-stage">
+      <div class="avatar-ring" id="orb">
+        <div class="wave-bars" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+      </div>
+      <div class="status-text" id="status">Pulsa aceptar para iniciar la llamada</div>
+    </div>
   </div>
 
   <div class="transcript" id="transcript"></div>
 
-  <div class="controls">
-    <button class="start-btn" id="startBtn">📞 Iniciar llamada</button>
-
-    <button class="ptt-btn" id="pttBtn">🎙️ Pulsar para hablar / detener</button>
-
-    <div class="call-actions" id="callActions">
-      <button class="round-btn active" id="micBtn" title="Micrófono">🎙️</button>
-      <button class="round-btn hangup" id="hangupBtn" title="Colgar llamada">📵</button>
-      <button class="round-btn active" id="speakerBtn" title="Voz del asistente">🔊</button>
+  <div class="bottom-dock">
+    <!-- Pre-call iPhone incoming/connect controls -->
+    <div class="precall-actions" id="precallActions">
+      <div class="ios-btn-col">
+        <button class="ios-circle decline" id="declineBtn" aria-label="Cancelar llamada">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.996.996 0 0 1 0-1.41C3.37 8.77 7.46 7 12 7s8.63 1.77 11.71 4.67c.39.39.39 1.02 0 1.41l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.1-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/>
+          </svg>
+        </button>
+        <span class="ios-label">Cancelar</span>
+      </div>
+      <div class="ios-btn-col">
+        <button class="ios-circle accept" id="startBtn" aria-label="Iniciar llamada">
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M20.01 15.38c-1.23 0-2.42-.2-3.53-.56a.977.977 0 0 0-1.01.24l-1.57 1.97c-2.83-1.35-5.48-3.9-6.89-6.83l1.95-1.66c.27-.28.35-.67.24-1.02-.37-1.11-.56-2.3-.56-3.53 0-.54-.45-.99-.99-.99H4.19C3.65 3 3 3.24 3 3.99 3 13.28 10.73 21 20.01 21c.71 0 .99-.63.99-1.18v-3.45c0-.54-.45-.99-.99-.99z"/>
+          </svg>
+        </button>
+        <span class="ios-label">Aceptar</span>
+      </div>
     </div>
 
-    <form class="text-fallback" id="textForm">
-      <input id="textInput" type="text" placeholder="O escribe tu duda aquí..." autocomplete="off" />
-      <button type="submit">Enviar</button>
+    <!-- Push-to-talk fallback for browsers without Web Speech API -->
+    <button class="ptt-pill" id="pttBtn" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
+        <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+        <line x1="12" y1="19" x2="12" y2="22"/>
+      </svg>
+      <span id="pttLabel">Pulsar para hablar</span>
+    </button>
+
+    <!-- Optional text input toggled by Teclado button -->
+    <form class="text-bar" id="textForm">
+      <input id="textInput" type="text" placeholder="Escribe tu duda..." autocomplete="off" />
+      <button class="send-icon-btn" type="submit" aria-label="Enviar">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="12" y1="19" x2="12" y2="5"/>
+          <polyline points="5 12 12 5 19 12"/>
+        </svg>
+      </button>
     </form>
 
-    <div class="ended-box" id="endedBox">
-      <strong>📞 Llamada finalizada</strong>
-      <p style="color:#94a3b8;margin:8px 0 0;font-size:0.9rem;">Tu ticket de ayuda (${safeTicket}) se ha cerrado automáticamente en WhatsApp.</p>
+    <!-- Active iPhone call controls -->
+    <div class="active-controls" id="callActions">
+      <div class="ios-grid">
+        <div class="ios-btn-col">
+          <button class="ios-circle" id="micBtn" type="button" aria-label="Silenciar micrófono">
+            <svg id="micIconOn" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="22"/>
+            </svg>
+            <svg id="micIconOff" style="display:none" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="2" y1="2" x2="22" y2="22"/>
+              <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/>
+              <path d="M5 10v2a7 7 0 0 0 12 5"/>
+              <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/>
+              <path d="M9 9v3a3 3 0 0 0 5.12 2.12"/>
+              <line x1="12" y1="19" x2="12" y2="22"/>
+            </svg>
+          </button>
+          <span class="ios-label" id="micLabel">Silenciar</span>
+        </div>
+
+        <div class="ios-btn-col">
+          <button class="ios-circle" id="chatToggleBtn" type="button" aria-label="Mostrar teclado">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+            </svg>
+          </button>
+          <span class="ios-label">Teclado</span>
+        </div>
+
+        <div class="ios-btn-col">
+          <button class="ios-circle toggled" id="speakerBtn" type="button" aria-label="Altavoz">
+            <svg id="spkIconOn" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+            </svg>
+            <svg id="spkIconOff" style="display:none" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+              <line x1="23" y1="9" x2="17" y2="15"/>
+              <line x1="17" y1="9" x2="23" y2="15"/>
+            </svg>
+          </button>
+          <span class="ios-label">Altavoz</span>
+        </div>
+      </div>
+
+      <div class="ios-btn-col">
+        <button class="ios-circle hangup" id="hangupBtn" type="button" aria-label="Colgar llamada">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.996.996 0 0 1 0-1.41C3.37 8.77 7.46 7 12 7s8.63 1.77 11.71 4.67c.39.39.39 1.02 0 1.41l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.1-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="ended-card" id="endedBox">
+      <strong>Llamada finalizada</strong>
+      <p>Tu ticket de ayuda (${safeTicket}) se ha cerrado automáticamente en WhatsApp.</p>
     </div>
   </div>
 
@@ -327,13 +610,23 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       const orbEl = document.getElementById("orb");
       const statusEl = document.getElementById("status");
       const timerEl = document.getElementById("timer");
+      const liveDot = document.getElementById("liveDot");
       const transcriptEl = document.getElementById("transcript");
+      const precallActions = document.getElementById("precallActions");
       const startBtn = document.getElementById("startBtn");
+      const declineBtn = document.getElementById("declineBtn");
       const callActions = document.getElementById("callActions");
       const micBtn = document.getElementById("micBtn");
+      const micIconOn = document.getElementById("micIconOn");
+      const micIconOff = document.getElementById("micIconOff");
+      const micLabel = document.getElementById("micLabel");
+      const chatToggleBtn = document.getElementById("chatToggleBtn");
       const speakerBtn = document.getElementById("speakerBtn");
+      const spkIconOn = document.getElementById("spkIconOn");
+      const spkIconOff = document.getElementById("spkIconOff");
       const hangupBtn = document.getElementById("hangupBtn");
       const pttBtn = document.getElementById("pttBtn");
+      const pttLabel = document.getElementById("pttLabel");
       const textForm = document.getElementById("textForm");
       const textInput = document.getElementById("textInput");
       const endedBox = document.getElementById("endedBox");
@@ -348,16 +641,18 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       let callEnded = false;
       let micEnabled = true;
       let speakerEnabled = true;
+      let textBarOpen = false;
       let isBusy = false;
       let startedAt = 0;
       let timerInterval = null;
 
       function setOrbState(state, text) {
-        orbEl.className = "orb" + (state ? " " + state : "");
+        orbEl.className = "avatar-ring" + (state ? " " + state : "");
         statusEl.textContent = text || "";
       }
 
       function addBubble(who, text) {
+        transcriptEl.classList.add("visible");
         const div = document.createElement("div");
         div.className = "msg " + who;
         div.textContent = text;
@@ -369,7 +664,21 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         const secs = Math.floor((Date.now() - startedAt) / 1000);
         const mm = String(Math.floor(secs / 60)).padStart(2, "0");
         const ss = String(secs % 60).padStart(2, "0");
-        timerEl.textContent = "En llamada · " + mm + ":" + ss;
+        timerEl.textContent = mm + ":" + ss;
+      }
+
+      function syncMicUi() {
+        // On iPhone, "Silenciar" lights up white when muted
+        micBtn.classList.toggle("toggled", !micEnabled);
+        micIconOn.style.display = micEnabled ? "block" : "none";
+        micIconOff.style.display = micEnabled ? "none" : "block";
+        micLabel.textContent = micEnabled ? "Silenciar" : "Silenciado";
+      }
+
+      function syncSpeakerUi() {
+        speakerBtn.classList.toggle("toggled", speakerEnabled);
+        spkIconOn.style.display = speakerEnabled ? "block" : "none";
+        spkIconOff.style.display = speakerEnabled ? "none" : "block";
       }
 
       function pickSpanishVoice() {
@@ -394,7 +703,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
           utter.rate = 1.03;
           const voice = pickSpanishVoice();
           if (voice) utter.voice = voice;
-          setOrbState("speaking", "Hablando...");
+          setOrbState("speaking", "Hablando");
           utter.onend = () => { if (onDone) onDone(); };
           utter.onerror = () => { if (onDone) onDone(); };
           window.speechSynthesis.speak(utter);
@@ -406,7 +715,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       function startListening() {
         if (!callActive || callEnded || !micEnabled || isBusy) return;
         if (!SpeechRecognition) {
-          setOrbState("", "Pulsa el botón de micrófono para hablar");
+          setOrbState("", "Pulsa el botón para hablar");
           return;
         }
         try {
@@ -418,7 +727,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
             recognition.maxAlternatives = 1;
 
             recognition.onstart = () => {
-              if (callActive && !isBusy) setOrbState("listening", "Escuchando... habla ahora");
+              if (callActive && !isBusy) setOrbState("listening", "Escuchando");
             };
             recognition.onresult = (event) => {
               const transcript =
@@ -431,9 +740,12 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
             };
             recognition.onerror = (e) => {
               if (e && (e.error === "not-allowed" || e.error === "service-not-allowed")) {
-                setOrbState("", "Permiso de micrófono denegado. Puedes escribir abajo.");
                 micEnabled = false;
-                micBtn.classList.remove("active");
+                syncMicUi();
+                setOrbState("", "Sin permiso de micrófono. Usa el teclado.");
+                textBarOpen = true;
+                textForm.classList.add("visible");
+                chatToggleBtn.classList.add("toggled");
                 return;
               }
               if (callActive && !isBusy && micEnabled) {
@@ -463,7 +775,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         isBusy = true;
         stopListening();
         addBubble("user", clean);
-        setOrbState("thinking", "Pensando...");
+        setOrbState("thinking", "Pensando");
 
         try {
           const resp = await fetch("/api/call/" + encodeURIComponent(TOKEN) + "/message", {
@@ -473,7 +785,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
           });
           const data = await resp.json().catch(() => null);
           if (resp.status === 410 || (data && data.closed)) {
-            finishCallUi("El ticket de ayuda ya está cerrado.");
+            finishCallUi("El ticket de ayuda ya está cerrado");
             return;
           }
           const reply = (data && (data.spokenText || data.reply)) || "Lo siento, no pude responder en este momento. Intenta preguntarme de nuevo.";
@@ -508,15 +820,15 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
             mediaRecorder.start();
             isRecordingAudio = true;
             pttBtn.classList.add("recording");
-            pttBtn.textContent = "⏹️ Detener y enviar";
-            setOrbState("listening", "Grabando tu pregunta...");
+            pttLabel.textContent = "Detener y enviar";
+            setOrbState("listening", "Grabando");
           } catch (_) {
-            setOrbState("", "No se pudo acceder al micrófono. Usa el cuadro de texto.");
+            setOrbState("", "No se pudo acceder al micrófono. Usa el teclado.");
           }
         } else {
           isRecordingAudio = false;
           pttBtn.classList.remove("recording");
-          pttBtn.textContent = "🎙️ Pulsar para hablar";
+          pttLabel.textContent = "Pulsar para hablar";
           if (mediaRecorder && mediaRecorder.state !== "inactive") {
             mediaRecorder.stop();
           }
@@ -525,8 +837,8 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
 
       async function sendAudioBlob(blob) {
         isBusy = true;
-        setOrbState("thinking", "Escuchando y pensando...");
-        addBubble("user", "🎙️ [Audio enviado]");
+        setOrbState("thinking", "Procesando audio");
+        addBubble("user", "Mensaje de voz enviado");
         try {
           const reader = new FileReader();
           const b64 = await new Promise((resolve, reject) => {
@@ -544,7 +856,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
           });
           const data = await resp.json().catch(() => null);
           if (resp.status === 410 || (data && data.closed)) {
-            finishCallUi("El ticket de ayuda ya está cerrado.");
+            finishCallUi("El ticket de ayuda ya está cerrado");
             return;
           }
           const reply = (data && (data.spokenText || data.reply)) || "No pude entender el audio. Intenta hablar de nuevo.";
@@ -582,11 +894,12 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
           try { window.speechSynthesis.cancel(); } catch (_) {}
         }
         if (timerInterval) clearInterval(timerInterval);
-        startBtn.style.display = "none";
-        callActions.style.display = "none";
-        pttBtn.style.display = "none";
-        textForm.style.display = "none";
-        endedBox.style.display = "block";
+        liveDot.classList.remove("on");
+        precallActions.style.display = "none";
+        callActions.classList.remove("visible");
+        pttBtn.classList.remove("visible");
+        textForm.classList.remove("visible");
+        endedBox.classList.add("visible");
         timerEl.textContent = "Llamada finalizada";
         setOrbState("", msg || "Ticket cerrado automáticamente");
       }
@@ -594,13 +907,14 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       startBtn.addEventListener("click", () => {
         callActive = true;
         startedAt = Date.now();
-        startBtn.style.display = "none";
-        callActions.style.display = "flex";
-        textForm.style.display = "flex";
+        precallActions.style.display = "none";
+        callActions.classList.add("visible");
+        liveDot.classList.add("on");
         if (!SpeechRecognition) {
-          pttBtn.style.display = "block";
-          pttBtn.textContent = "🎙️ Pulsar para hablar";
+          pttBtn.classList.add("visible");
         }
+        syncMicUi();
+        syncSpeakerUi();
         updateTimer();
         timerInterval = setInterval(updateTimer, 1000);
 
@@ -611,10 +925,14 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         });
       });
 
+      declineBtn.addEventListener("click", () => {
+        notifyHangup(false);
+        finishCallUi("Llamada cancelada");
+      });
+
       micBtn.addEventListener("click", () => {
         micEnabled = !micEnabled;
-        micBtn.classList.toggle("active", micEnabled);
-        micBtn.textContent = micEnabled ? "🎙️" : "🔇";
+        syncMicUi();
         if (micEnabled) {
           startListening();
         } else {
@@ -623,10 +941,16 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         }
       });
 
+      chatToggleBtn.addEventListener("click", () => {
+        textBarOpen = !textBarOpen;
+        chatToggleBtn.classList.toggle("toggled", textBarOpen);
+        textForm.classList.toggle("visible", textBarOpen);
+        if (textBarOpen) textInput.focus();
+      });
+
       speakerBtn.addEventListener("click", () => {
         speakerEnabled = !speakerEnabled;
-        speakerBtn.classList.toggle("active", speakerEnabled);
-        speakerBtn.textContent = speakerEnabled ? "🔊" : "🔈";
+        syncSpeakerUi();
         if (!speakerEnabled && "speechSynthesis" in window) {
           try { window.speechSynthesis.cancel(); } catch (_) {}
         }
@@ -636,7 +960,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
 
       hangupBtn.addEventListener("click", () => {
         notifyHangup(false);
-        finishCallUi("Has colgado la llamada. Ticket cerrado.");
+        finishCallUi("Has colgado la llamada");
       });
 
       textForm.addEventListener("submit", (e) => {
@@ -1032,10 +1356,21 @@ function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBase
     return false;
   }
 
+  async function closeAllTickets(reason = "stopped") {
+    const list = Array.from(activeTickets.values());
+    let closedCount = 0;
+    for (const t of list) {
+      const ok = await closeHelpTicket(t, reason);
+      if (ok) closedCount += 1;
+    }
+    return closedCount;
+  }
+
   return {
     openHelpTicket,
     findHelpTicketForUser,
     closeHelpTicket,
+    closeAllTickets,
     handlePrivateTicketMessage,
     handleCallHttpRequest,
     getActiveTicketCount: () => activeTickets.size

@@ -15,6 +15,7 @@ const hourlyUsageByUser = new Map(); // userKey -> { count, windowStart }
 const conversationHistory = new Map(); // userKey -> { updatedAt, messages: [{ role, text }] }
 let quotaExhaustedUntil = 0;
 let quotaExhaustedReason = "";
+let aiManuallyStopped = false;
 
 function getGeminiApiKey() {
   return (process.env.GEMINI_API_KEY || "").trim();
@@ -48,7 +49,20 @@ function markQuotaExhausted(reason) {
   console.warn(`[AI] Plan gratuito/cuota de Gemini agotada (${quotaExhaustedReason}). IA pausada automáticamente durante ${Math.round(QUOTA_EXHAUSTED_COOLDOWN_MS / 60000)} min; !help mostrará solo comandos.`);
 }
 
+function setAiManuallyStopped(stopped) {
+  aiManuallyStopped = Boolean(stopped);
+  if (!aiManuallyStopped) {
+    quotaExhaustedUntil = 0;
+    quotaExhaustedReason = "";
+  }
+}
+
+function isAiManuallyStopped() {
+  return aiManuallyStopped;
+}
+
 function isAiAvailable() {
+  if (aiManuallyStopped) return false;
   if (!isGeminiConfigured()) return false;
   if (quotaExhaustedUntil && Date.now() < quotaExhaustedUntil) return false;
   if (quotaExhaustedUntil && Date.now() >= quotaExhaustedUntil) {
@@ -62,6 +76,7 @@ function getAiStatus() {
   return {
     configured: isGeminiConfigured(),
     available: isAiAvailable(),
+    manuallyStopped: aiManuallyStopped,
     quotaExhausted: Boolean(quotaExhaustedUntil && Date.now() < quotaExhaustedUntil),
     quotaExhaustedUntil: quotaExhaustedUntil || 0,
     quotaExhaustedReason: quotaExhaustedReason || ""
@@ -193,17 +208,21 @@ function appendHistory(userKey, userText, modelText) {
   });
 }
 
-async function callGeminiGenerateContent({ apiKey, model, systemInstruction, contents, maxOutputTokens = 420 }) {
+async function callGeminiGenerateContent({ apiKey, model, systemInstruction, contents, maxOutputTokens = 420, responseMimeType = "" }) {
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const generationConfig = {
+    temperature: 0.3,
+    maxOutputTokens
+  };
+  if (responseMimeType) {
+    generationConfig.responseMimeType = responseMimeType;
+  }
   const body = {
     system_instruction: {
       parts: [{ text: systemInstruction }]
     },
     contents,
-    generationConfig: {
-      temperature: 0.3,
-      maxOutputTokens
-    }
+    generationConfig
   };
 
   const response = await fetch(url, {
@@ -233,7 +252,7 @@ async function callGeminiGenerateContent({ apiKey, model, systemInstruction, con
   return replyText;
 }
 
-async function invokeGeminiWithFallback({ systemInstruction, contents, maxOutputTokens = 420 }) {
+async function invokeGeminiWithFallback({ systemInstruction, contents, maxOutputTokens = 420, responseMimeType = "" }) {
   const apiKey = getGeminiApiKey();
   const primaryModel = getGeminiModel();
   try {
@@ -242,7 +261,8 @@ async function invokeGeminiWithFallback({ systemInstruction, contents, maxOutput
       model: primaryModel,
       systemInstruction,
       contents,
-      maxOutputTokens
+      maxOutputTokens,
+      responseMimeType
     });
   } catch (err) {
     if ((err.status === 404 || err.status === 400) && primaryModel !== FALLBACK_MODEL) {
@@ -252,7 +272,8 @@ async function invokeGeminiWithFallback({ systemInstruction, contents, maxOutput
         model: FALLBACK_MODEL,
         systemInstruction,
         contents,
-        maxOutputTokens
+        maxOutputTokens,
+        responseMimeType
       });
     }
     throw err;
@@ -265,6 +286,9 @@ async function invokeGeminiWithFallback({ systemInstruction, contents, maxOutput
  */
 async function askBotSupportAI({ userKey, userText, botName, voiceMode = false }) {
   if (!isAiAvailable()) {
+    if (aiManuallyStopped) {
+      return { ok: false, skipped: "manually_stopped", quotaExhausted: false };
+    }
     return {
       ok: false,
       skipped: isGeminiConfigured() ? "quota_exhausted" : "not_configured",
@@ -337,6 +361,9 @@ async function askBotSupportAI({ userKey, userText, botName, voiceMode = false }
  */
 async function askBotSupportAudioAI({ userKey, audioBase64, mimeType, botName }) {
   if (!isAiAvailable()) {
+    if (aiManuallyStopped) {
+      return { ok: false, skipped: "manually_stopped", quotaExhausted: false };
+    }
     return {
       ok: false,
       skipped: isGeminiConfigured() ? "quota_exhausted" : "not_configured",
@@ -409,14 +436,138 @@ async function askBotSupportAudioAI({ userKey, audioBase64, mimeType, botName })
   };
 }
 
+/**
+ * Second-layer AI forensic analysis of a ticket PDF using Gemini multimodal PDF input.
+ * Automatically skips (falling back to the normal pdfcheck) when AI quota is exhausted or unavailable.
+ */
+async function analyzeTicketPdfWithAI({ pdfBuffer, pdfCheck, nowDate = new Date() }) {
+  if (!isAiAvailable()) {
+    if (aiManuallyStopped) {
+      return { ok: false, skipped: "manually_stopped", quotaExhausted: false };
+    }
+    return {
+      ok: false,
+      skipped: isGeminiConfigured() ? "quota_exhausted" : "not_configured",
+      quotaExhausted: isGeminiConfigured()
+    };
+  }
+  if (!Buffer.isBuffer(pdfBuffer) || pdfBuffer.length === 0 || pdfBuffer.length > 8 * 1024 * 1024) {
+    return { ok: false, skipped: "size_out_of_range" };
+  }
+
+  const todayIso = [
+    nowDate.getFullYear(),
+    String(nowDate.getMonth() + 1).padStart(2, "0"),
+    String(nowDate.getDate()).padStart(2, "0")
+  ].join("-");
+  const yesterday = new Date(nowDate.getTime() - 24 * 60 * 60 * 1000);
+  const yesterdayIso = [
+    yesterday.getFullYear(),
+    String(yesterday.getMonth() + 1).padStart(2, "0"),
+    String(yesterday.getDate()).padStart(2, "0")
+  ].join("-");
+
+  const systemInstruction = [
+    "Eres un analista forense de entradas de eventos (conciertos, discotecas, festivales, fiestas universitarias) en formato PDF.",
+    `La fecha de hoy es ${todayIso}. IMPORTANTE: Las entradas con fecha de AYER (${yesterdayIso}) o de HOY (${todayIso}) o futuras SON VÁLIDAS (muchas fiestas de noche se venden de madrugada al día siguiente). Solo marca isExpired=true si la fecha del evento es ANTERIOR a ${yesterdayIso} (hace 2 o más días).`,
+    "Analiza el PDF adjunto y responde ÚNICAMENTE con un JSON válido con esta estructura exacta:",
+    "{",
+    '  "isEventTicket": true o false,',
+    '  "verdict": "VALIDO" | "SOSPECHOSO" | "RECHAZADO",',
+    '  "confidence": número de 0 a 100,',
+    '  "isExpired": true o false,',
+    '  "eventName": "nombre del evento o cadena vacía",',
+    '  "eventDate": "YYYY-MM-DD si aparece con año claro, si no cadena vacía",',
+    '  "eventLocation": "sala/ciudad o cadena vacía",',
+    '  "reason": "explicación muy breve en español (máx 120 caracteres)",',
+    '  "redFlags": ["lista breve de alertas si existen"]',
+    "}",
+    "Criterios estrictos:",
+    "- RECHAZADO solo si NO es una entrada de evento (ej: factura, apuntes, PDF en blanco, documento cualquiera) o si es una falsificación evidente/manipulada con alta certeza.",
+    "- SOSPECHOSO si parece una entrada pero faltan datos clave (sin QR/código, edición dudosa, texto incoherente).",
+    "- VALIDO si parece una entrada legítima de evento/discoteca/festival (ej: Fourvenues, Xceed, Dice, Enterticket, Entradas.com, Ticketmaster, Bclever, Fever, Nyxell, etc. o PDF de evento con QR/código y datos reales)."
+  ].join("\n");
+
+  const forensicSummary = pdfCheck
+    ? `Análisis técnico previo: verdict=${pdfCheck.verdict}, riskScore=${pdfCheck.riskScore}, redFlags=${JSON.stringify(pdfCheck.redFlags || [])}, warnings=${JSON.stringify(pdfCheck.warnings || [])}.`
+    : "";
+
+  const contents = [
+    {
+      role: "user",
+      parts: [
+        {
+          inline_data: {
+            mime_type: "application/pdf",
+            data: pdfBuffer.toString("base64")
+          }
+        },
+        {
+          text: `Analiza este PDF de entrada y devuelve el JSON solicitado. ${forensicSummary}`.trim()
+        }
+      ]
+    }
+  ];
+
+  let rawReply = "";
+  try {
+    rawReply = await invokeGeminiWithFallback({
+      systemInstruction,
+      contents,
+      maxOutputTokens: 320,
+      responseMimeType: "application/json"
+    });
+  } catch (err) {
+    console.error("[AI] Error analizando PDF con Gemini:", err.message || err);
+    if (isQuotaError(err)) {
+      markQuotaExhausted(err.message || `HTTP ${err.status}`);
+      return { ok: false, skipped: "quota_exhausted", quotaExhausted: true };
+    }
+    return { ok: false, skipped: "api_error" };
+  }
+
+  if (!rawReply) {
+    return { ok: false, skipped: "empty_reply" };
+  }
+
+  let parsed = null;
+  try {
+    const cleaned = rawReply.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    console.warn("[AI] Respuesta JSON inválida al analizar PDF:", rawReply.slice(0, 160));
+    return { ok: false, skipped: "invalid_json" };
+  }
+
+  const verdictRaw = String(parsed.verdict || "VALIDO").toUpperCase().trim();
+  const verdict = ["VALIDO", "SOSPECHOSO", "RECHAZADO"].includes(verdictRaw) ? verdictRaw : "VALIDO";
+  const confidence = Number.isFinite(Number(parsed.confidence)) ? Math.max(0, Math.min(100, Number(parsed.confidence))) : 50;
+
+  return {
+    ok: true,
+    isEventTicket: parsed.isEventTicket !== false,
+    verdict,
+    confidence,
+    isExpired: Boolean(parsed.isExpired),
+    eventName: String(parsed.eventName || "").trim().slice(0, 90),
+    eventDate: String(parsed.eventDate || "").trim().slice(0, 40),
+    eventLocation: String(parsed.eventLocation || "").trim().slice(0, 90),
+    reason: String(parsed.reason || "").trim().slice(0, 160),
+    redFlags: Array.isArray(parsed.redFlags) ? parsed.redFlags.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 4) : []
+  };
+}
+
 module.exports = {
   isGeminiConfigured,
   isAiAvailable,
+  isAiManuallyStopped,
+  setAiManuallyStopped,
   getAiStatus,
   markQuotaExhausted,
   getGeminiModel,
   stripMarkdownForSpeech,
   clearConversationHistory,
   askBotSupportAI,
-  askBotSupportAudioAI
+  askBotSupportAudioAI,
+  analyzeTicketPdfWithAI
 };

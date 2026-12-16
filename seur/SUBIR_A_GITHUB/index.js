@@ -101,7 +101,13 @@ const {
 } = require("./security");
 const { createAdminMenuController } = require("./adminmenu");
 const { createWebAdminHandler } = require("./webadmin");
-const { isGeminiConfigured, isAiAvailable } = require("./ai_support");
+const {
+  isGeminiConfigured,
+  isAiAvailable,
+  isAiManuallyStopped,
+  setAiManuallyStopped,
+  analyzeTicketPdfWithAI
+} = require("./ai_support");
 const { createHelpTicketManager } = require("./help_tickets");
 
 const GROUP_NAME_FILTER = (process.env.GROUP_NAME || "").trim().toLowerCase();
@@ -176,6 +182,9 @@ console.warn = (...args) => { pushServerLog("warn", args); _origWarn(...args); }
 console.error = (...args) => { pushServerLog("error", args); _origError(...args); };
 
 const store = ensureEscrowStore(loadStore());
+if (store && store.aiDisabled) {
+  setAiManuallyStopped(true);
+}
 if (syncHistoricalTradeStats(store) > 0) {
   saveStore(store);
 }
@@ -248,6 +257,7 @@ const server = http.createServer(async (req, res) => {
         telegramLinked: Boolean(TELEGRAM_ADMIN_CHAT_ID || (store && store.telegramAdminChatId)),
         geminiConfigured: Boolean(isGeminiConfigured()),
         geminiAvailable: Boolean(isAiAvailable()),
+        geminiManuallyStopped: Boolean(isAiManuallyStopped()),
         activeHelpTickets: helpTicketManager.getActiveTicketCount()
       })
     );
@@ -576,7 +586,8 @@ function buildHelpText(brandName, { isGroupAdmin = false, isSuper = false } = {}
     lines.push(
       ``,
       `🎛️ *Super Admin (por privado):*`,
-      `• \`menu\` / \`!panel\` — Abrir panel interactivo multi-grupo`
+      `• \`menu\` / \`!panel\` — Abrir panel interactivo multi-grupo`,
+      `• \`!stopai\` / \`!startai\` — Desactivar o reactivar la IA en todo el bot`
     );
   }
 
@@ -2479,6 +2490,41 @@ async function handlePrivateMessage(rawMsg) {
     return;
   }
 
+  // 1a-ai) Super-Admin ONLY (694311723): !stopai / !startai — kill switch for ALL Gemini AI features
+  if (first === "!stopai" || first === "!startai") {
+    if (!isSuperAdmin(sender)) {
+      await sendText(senderJid, "🔒 Solo el propietario principal (694311723) puede usar este comando.");
+      return;
+    }
+    if (first === "!stopai") {
+      setAiManuallyStopped(true);
+      store.aiDisabled = true;
+      saveStore(store, { immediate: true });
+      const closedCount = await helpTicketManager.closeAllTickets("stopped");
+      await sendText(
+        senderJid,
+        [
+          `🛑 *IA desactivada en todo el bot.*`,
+          `• \`!help\` mostrará solo la lista de comandos (sin chat ni llamada IA).`,
+          `• Las entradas PDF se verificarán únicamente con el checker normal.`,
+          closedCount > 0 ? `• Tickets de ayuda abiertos cerrados: *${closedCount}*.` : "",
+          `💡 Usa \`!startai\` cuando quieras volver a activarla.`
+        ].filter(Boolean).join("\n")
+      );
+      return;
+    }
+    setAiManuallyStopped(false);
+    store.aiDisabled = false;
+    saveStore(store, { immediate: true });
+    await sendText(
+      senderJid,
+      isGeminiConfigured()
+        ? "✅ *IA reactivada en todo el bot* (`!help` con chat/llamada IA y doble análisis de PDFs)."
+        : "⚠️ IA desbloqueada, pero falta configurar `GEMINI_API_KEY` para que funcione."
+    );
+    return;
+  }
+
   // 1) Super-Admin OR Group-Admin private commands: !list, !confirm, !id, !ig, !pendientes, SI/NO
   //    (Group admins ONLY see and manage escrows from their assigned group(s)!)
   const managedGroupIds = getManagedGroupIdsForIdentity(sender);
@@ -2885,7 +2931,7 @@ async function handlePrivateMessage(rawMsg) {
 
   if (pendingEscrows.length === 0) {
     // 6) Private-only AI Help Ticket handler (ONLY responds when user opened a ticket via !help, NEVER in groups)
-    if (!isGroupJid(senderJid) && body && isGeminiConfigured()) {
+    if (!isGroupJid(senderJid) && body && isAiAvailable()) {
       await helpTicketManager.handlePrivateTicketMessage({
         sender,
         senderJid,
@@ -2935,6 +2981,47 @@ async function handlePrivateMessage(rawMsg) {
   const pdfCheck = (mimeLower === "application/pdf" && hasPdfHeader)
     ? analyzeTicketPdf(pdfBuffer)
     : { isValidPdf: false, verdict: "RECHAZADO", emoji: "🔴", riskScore: 100, redFlags: ["Archivo no es PDF"], warnings: [] };
+
+  // Second-layer Gemini AI PDF verification (automatically skipped when free tier quota is exhausted -> uses normal checker only)
+  if (pdfCheck.isValidPdf && pdfCheck.verdict !== "RECHAZADO" && isAiAvailable()) {
+    const aiPdf = await analyzeTicketPdfWithAI({ pdfBuffer, pdfCheck });
+    if (aiPdf && aiPdf.ok) {
+      pdfCheck.aiAnalysis = aiPdf;
+      pdfCheck.redFlags = Array.isArray(pdfCheck.redFlags) ? pdfCheck.redFlags : [];
+      pdfCheck.warnings = Array.isArray(pdfCheck.warnings) ? pdfCheck.warnings : [];
+      pdfCheck.eventInfo = pdfCheck.eventInfo || { eventName: "", eventDate: "", eventLocation: "", eventDateTs: null, isExpired: false };
+
+      if (!pdfCheck.eventInfo.eventName && aiPdf.eventName) pdfCheck.eventInfo.eventName = aiPdf.eventName;
+      if (!pdfCheck.eventInfo.eventDate && aiPdf.eventDate) pdfCheck.eventInfo.eventDate = aiPdf.eventDate;
+      if (!pdfCheck.eventInfo.eventLocation && aiPdf.eventLocation) pdfCheck.eventInfo.eventLocation = aiPdf.eventLocation;
+
+      // Double-check AI expiration strictly allowing TODAY and YESTERDAY (for 2 AM next-day resales)
+      if (!pdfCheck.eventInfo.isExpired && aiPdf.isExpired && aiPdf.eventDate) {
+        const isoMatch = aiPdf.eventDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (isoMatch) {
+          const evUtc = Date.UTC(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]));
+          const nowD = new Date();
+          const yesterdayUtc = Date.UTC(nowD.getFullYear(), nowD.getMonth(), nowD.getDate()) - 24 * 60 * 60 * 1000;
+          if (evUtc < yesterdayUtc) {
+            pdfCheck.eventInfo.isExpired = true;
+            pdfCheck.eventInfo.eventDateTs = evUtc;
+          }
+        }
+      }
+
+      if (aiPdf.isEventTicket === false || (aiPdf.verdict === "RECHAZADO" && aiPdf.confidence >= 75)) {
+        pdfCheck.verdict = "RECHAZADO";
+        pdfCheck.emoji = "🔴";
+        pdfCheck.riskScore = Math.max(pdfCheck.riskScore || 0, 85);
+        pdfCheck.redFlags.push(`IA: ${aiPdf.reason || "No parece una entrada auténtica"}`);
+      } else if (aiPdf.verdict === "SOSPECHOSO") {
+        pdfCheck.verdict = "SOSPECHOSO";
+        pdfCheck.emoji = "🟡";
+        pdfCheck.riskScore = Math.max(pdfCheck.riskScore || 0, 45);
+        pdfCheck.warnings.push(`IA: ${aiPdf.reason || "Indicios sospechosos"}`);
+      }
+    }
+  }
 
   // Invalid / forged PDF -> reply ONLY "Entrada falsa", log small auto-report, alert admin if > 7 attempts
   if (!pdfCheck.isValidPdf || pdfCheck.verdict === "RECHAZADO") {
@@ -3157,7 +3244,7 @@ async function handleGroupMessage(rawMsg) {
   const command = parts[0].toLowerCase();
   const args = parts.slice(1).join(" ").trim();
 
-  const supportedCommands = ["!help", "!yo", "!perfil", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify", "!ig", "!id"];
+  const supportedCommands = ["!help", "!yo", "!perfil", "!compra", "!sospechosos", "!reportar", "!fiable", "!limpiar", "!verify", "!ig", "!id", "!stopai", "!startai"];
   if (!supportedCommands.includes(command)) return;
 
   const cooldownKey = `${groupId}:${sender.key}`;
@@ -3182,6 +3269,43 @@ async function handleGroupMessage(rawMsg) {
     if (sentPrivateJid && isAiAvailable()) {
       await helpTicketManager.openHelpTicket({ sender, privateJid: sentPrivateJid });
     }
+    return;
+  }
+
+  // 0b. !stopai / !startai (Super Admin 694311723 ONLY)
+  if (command === "!stopai" || command === "!startai") {
+    if (!isSuperAdmin(sender)) {
+      await replyPrivately(rawMsg, sender, "🔒 Solo el propietario principal (694311723) puede usar este comando.");
+      return;
+    }
+    if (command === "!stopai") {
+      setAiManuallyStopped(true);
+      store.aiDisabled = true;
+      saveStore(store, { immediate: true });
+      const closedCount = await helpTicketManager.closeAllTickets("stopped");
+      await replyPrivately(
+        rawMsg,
+        sender,
+        [
+          `🛑 *IA desactivada en todo el bot.*`,
+          `• \`!help\` mostrará solo la lista de comandos (sin chat ni llamada IA).`,
+          `• Las entradas PDF se verificarán únicamente con el checker normal.`,
+          closedCount > 0 ? `• Tickets de ayuda abiertos cerrados: *${closedCount}*.` : "",
+          `💡 Usa \`!startai\` cuando quieras volver a activarla.`
+        ].filter(Boolean).join("\n")
+      );
+      return;
+    }
+    setAiManuallyStopped(false);
+    store.aiDisabled = false;
+    saveStore(store, { immediate: true });
+    await replyPrivately(
+      rawMsg,
+      sender,
+      isGeminiConfigured()
+        ? "✅ *IA reactivada en todo el bot* (`!help` con chat/llamada IA y doble análisis de PDFs)."
+        : "⚠️ IA desbloqueada, pero falta configurar `GEMINI_API_KEY` para que funcione."
+    );
     return;
   }
 

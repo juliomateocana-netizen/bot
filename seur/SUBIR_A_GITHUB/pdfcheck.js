@@ -974,11 +974,13 @@ function isEventDateExpired(eventDateStr, nowDate = new Date()) {
   const eventDayUtc = parseEventDateDayStart(eventDateStr);
   if (eventDayUtc === null) return { eventDateTs: null, isExpired: false };
 
-  // Compare day-only against today (so an event happening TODAY is still valid!)
+  // Compare day-only allowing TODAY and YESTERDAY (so tickets for last night's event sold at 2 AM next day are still valid!)
+  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
   const todayUtc = Date.UTC(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
+  const yesterdayUtc = todayUtc - ONE_DAY_MS;
   return {
     eventDateTs: eventDayUtc,
-    isExpired: eventDayUtc < todayUtc
+    isExpired: eventDayUtc < yesterdayUtc
   };
 }
 
