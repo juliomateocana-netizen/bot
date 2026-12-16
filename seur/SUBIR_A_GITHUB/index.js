@@ -106,7 +106,8 @@ const {
   isAiAvailable,
   isAiManuallyStopped,
   setAiManuallyStopped,
-  analyzeTicketPdfWithAI
+  analyzeTicketPdfWithAI,
+  analyzeBizumProofWithAI
 } = require("./ai_support");
 const { createHelpTicketManager } = require("./help_tickets");
 
@@ -207,7 +208,8 @@ const phoneToLidCache = new Map(); // phone digits -> lid
 const helpTicketManager = createHelpTicketManager({
   sendPrivateMessage: (jid, text) => sendText(jid, text),
   getBotName: () => BOT_NAME,
-  getPublicBaseUrl
+  getPublicBaseUrl,
+  getBotPhone: () => getBotPhoneDigits()
 });
 
 let sock = null;
@@ -1764,6 +1766,62 @@ async function kickAndBlacklistUser({ groupId, target, reason, adminJid }) {
 }
 
 async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, proofMime = "image/jpeg") {
+  const brandName = getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName);
+  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
+  const qty = escrow.quantity || 1;
+  const qtyLabel = qty === 1 ? "1 entrada" : `${qty} entradas`;
+  const groupCfg = escrow.sourceGroupId ? ensureGroupConfig(store, escrow.sourceGroupId, escrow.sourceGroupName) : null;
+  const groupBizums = groupCfg && Array.isArray(groupCfg.bizumNumbers) && groupCfg.bizumNumbers.length > 0
+    ? groupCfg.bizumNumbers
+    : BIZUM_NUMBERS;
+
+  // Optional AI verification of the Bizum screenshot (runs ONLY if AI is available & has quota; skipped if !stopai or quota exhausted)
+  let bizumAi = null;
+  if (proofBuffer && isAiAvailable()) {
+    const aiRes = await analyzeBizumProofWithAI({
+      imageBuffer: proofBuffer,
+      mimeType: proofMime,
+      expectedAmountEur: pricing.totalEur,
+      expectedConcept: escrow.id,
+      allowedBizumNumbers: groupBizums
+    });
+    if (aiRes && aiRes.ok) {
+      bizumAi = aiRes;
+      escrow.bizumAiCheck = aiRes;
+
+      const shouldReject =
+        aiRes.isBizumScreenshot === false ||
+        (aiRes.verdict === "RECHAZADO" && aiRes.confidence >= 75);
+
+      if (shouldReject) {
+        escrow.status = ESCROW_STATUS.WAITING_PROOF;
+        saveStore(store);
+
+        const issueList = aiRes.issues.length > 0
+          ? aiRes.issues.map((i) => `• ${i}`).join("\n")
+          : `• ${aiRes.reason || "La captura no cumple los requisitos del Bizum."}`;
+
+        const reqHint = pricing.totalEur > 0
+          ? `💶 Importe exacto: *${pricing.totalEur.toFixed(2)} €*\n📝 Concepto obligatorio: *${escrow.id}*`
+          : `📝 Concepto obligatorio: *${escrow.id}*`;
+
+        if (buyerJid) {
+          await sendText(
+            buyerJid,
+            [
+              `❌ *Captura de Bizum no válida (${escrow.id})*`,
+              issueList,
+              ``,
+              reqHint,
+              `📸 Envía de nuevo la captura correcta del Bizum completado para que pueda pasar a confirmación.`
+            ].join("\n")
+          );
+        }
+        return false;
+      }
+    }
+  }
+
   if (proofBuffer) {
     try {
       saveProofMedia(escrow, proofBuffer, proofMime);
@@ -1772,16 +1830,23 @@ async function requestAdminConfirmation(escrow, buyerJid, proofBuffer = null, pr
     }
   }
 
-  const brandName = getGroupBrandName(store, escrow.sourceGroupId, escrow.sourceGroupName);
-  const pricing = escrow.pricing || { basePriceEur: 0, feeEur: 0, totalEur: 0 };
-  const qty = escrow.quantity || 1;
-  const qtyLabel = qty === 1 ? "1 entrada" : `${qty} entradas`;
   const pdfLine = escrow.pdfCheck ? `\n${formatPdfCheckShort(escrow.pdfCheck)}` : "";
+  let bizumAiLine = "";
+  if (bizumAi) {
+    if (bizumAi.verdict === "VALIDO") {
+      const amtText = bizumAi.detectedAmountEur !== null ? `${bizumAi.detectedAmountEur.toFixed(2)} €` : "importe OK";
+      const conceptText = bizumAi.detectedConcept || escrow.id;
+      bizumAiLine = `\n🤖 IA Bizum: ✅ *CORRECTO* (${amtText} · concepto ${conceptText})`;
+    } else {
+      const warnReason = bizumAi.issues[0] || bizumAi.reason || "Revisar captura manualmente";
+      bizumAiLine = `\n🤖 IA Bizum: ⚠️ *REVISAR* — ${warnReason}`;
+    }
+  }
   const priceLine = pricing.totalEur > 0
     ? `\n💵 Total Bizum: *${pricing.totalEur.toFixed(2)} €* (Concepto: *${escrow.id}*)\n📤 Vendedor: *${pricing.basePriceEur.toFixed(2)} €* · Comisión: *${pricing.feeEur.toFixed(2)} €*`
     : `\n📝 Concepto: *${escrow.id}*`;
 
-  const summary = `💳 *CONFIRMAR BIZUM — ${escrow.id}* (${brandName} · ${qtyLabel})\n🛒 ${formatParty(escrow.buyer)} → 🎟️ ${formatParty(escrow.seller)}${priceLine}${pdfLine}`;
+  const summary = `💳 *CONFIRMAR BIZUM — ${escrow.id}* (${brandName} · ${qtyLabel})\n🛒 ${formatParty(escrow.buyer)} → 🎟️ ${formatParty(escrow.seller)}${priceLine}${pdfLine}${bizumAiLine}`;
   const adminPhones = getNotificationAdminsForGroup(escrow.sourceGroupId);
 
   try {

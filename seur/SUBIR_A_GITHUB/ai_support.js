@@ -1,6 +1,8 @@
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const FALLBACK_MODEL = "gemini-3.8-flash";
+const DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts";
+const DEFAULT_TTS_VOICE = "Aoede";
 
 const AI_COOLDOWN_MS = 3 * 1000;
 const AI_HOURLY_LIMIT = 40;
@@ -557,6 +559,266 @@ async function analyzeTicketPdfWithAI({ pdfBuffer, pdfCheck, nowDate = new Date(
   };
 }
 
+function pcm16ToWavBuffer(pcmBuffer, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const dataSize = pcmBuffer.length;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20);  // PCM format
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, pcmBuffer]);
+}
+
+const ttsGreetingCache = new Map();
+
+/**
+ * Generates human-sounding Spanish speech audio (WAV base64) using Gemini native neural TTS.
+ */
+async function synthesizeHumanSpeechWav(text, { cacheKey = "" } = {}) {
+  if (!isAiAvailable()) {
+    return { ok: false, skipped: "ai_unavailable" };
+  }
+  const clean = stripMarkdownForSpeech(text).slice(0, 450);
+  if (!clean) return { ok: false, skipped: "empty" };
+
+  if (cacheKey && ttsGreetingCache.has(cacheKey)) {
+    return ttsGreetingCache.get(cacheKey);
+  }
+
+  const apiKey = getGeminiApiKey();
+  const ttsModel = (process.env.GEMINI_TTS_MODEL || DEFAULT_TTS_MODEL).trim() || DEFAULT_TTS_MODEL;
+  const ttsVoice = (process.env.GEMINI_TTS_VOICE || DEFAULT_TTS_VOICE).trim() || DEFAULT_TTS_VOICE;
+  const url = `${GEMINI_API_BASE}/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: `Di esto en español natural, cercano y humano, como en una llamada telefónica real (sin añadir nada extra): ${clean}`
+              }
+            ]
+          }
+        ],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: ttsVoice
+              }
+            }
+          }
+        }
+      }),
+      signal: AbortSignal.timeout(20000)
+    });
+
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      const errMsg = (data && data.error && data.error.message) || `Gemini TTS HTTP ${response.status}`;
+      const err = new Error(errMsg);
+      err.status = response.status;
+      if (isQuotaError(err)) {
+        markQuotaExhausted(errMsg);
+      }
+      console.warn("[AI TTS] Fallback a voz local:", errMsg);
+      return { ok: false, skipped: "tts_error" };
+    }
+
+    const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+    const audioPart = Array.isArray(parts) ? parts.find((p) => p && p.inlineData && p.inlineData.data) : null;
+    if (!audioPart) {
+      return { ok: false, skipped: "no_audio" };
+    }
+
+    const rawMime = String(audioPart.inlineData.mimeType || "audio/L16;codec=pcm;rate=24000");
+    const rawBuf = Buffer.from(audioPart.inlineData.data, "base64");
+    let finalBuf = rawBuf;
+    let finalMime = rawMime;
+
+    if (/audio\/l16|codec=pcm|audio\/pcm/i.test(rawMime)) {
+      const rateMatch = rawMime.match(/rate=(\d+)/i);
+      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+      finalBuf = pcm16ToWavBuffer(rawBuf, sampleRate, 1, 16);
+      finalMime = "audio/wav";
+    }
+
+    const result = {
+      ok: true,
+      audioBase64: finalBuf.toString("base64"),
+      audioMime: finalMime
+    };
+
+    if (cacheKey) {
+      ttsGreetingCache.set(cacheKey, result);
+      if (ttsGreetingCache.size > 10) {
+        const oldest = ttsGreetingCache.keys().next().value;
+        ttsGreetingCache.delete(oldest);
+      }
+    }
+    return result;
+  } catch (err) {
+    console.warn("[AI TTS] Error generando voz neuronal:", err.message || err);
+    return { ok: false, skipped: "tts_exception" };
+  }
+}
+
+/**
+ * Analyzes a buyer's Bizum payment screenshot using Gemini multimodal vision.
+ * Automatically skips when AI is unavailable, quota is exhausted, or !stopai is active.
+ */
+async function analyzeBizumProofWithAI({
+  imageBuffer,
+  mimeType = "image/jpeg",
+  expectedAmountEur = 0,
+  expectedConcept = "",
+  allowedBizumNumbers = [],
+  nowDate = new Date()
+}) {
+  if (!isAiAvailable()) {
+    if (aiManuallyStopped) {
+      return { ok: false, skipped: "manually_stopped", quotaExhausted: false };
+    }
+    return {
+      ok: false,
+      skipped: isGeminiConfigured() ? "quota_exhausted" : "not_configured",
+      quotaExhausted: isGeminiConfigured()
+    };
+  }
+  if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0 || imageBuffer.length > 8 * 1024 * 1024) {
+    return { ok: false, skipped: "size_out_of_range" };
+  }
+
+  const safeMime = String(mimeType || "image/jpeg").split(";")[0].trim().toLowerCase() || "image/jpeg";
+  const todayIso = [
+    nowDate.getFullYear(),
+    String(nowDate.getMonth() + 1).padStart(2, "0"),
+    String(nowDate.getDate()).padStart(2, "0")
+  ].join("-");
+
+  const cleanAllowedNums = (Array.isArray(allowedBizumNumbers) ? allowedBizumNumbers : [])
+    .map((n) => String(n || "").trim())
+    .filter(Boolean);
+
+  const reqLines = [
+    `- Fecha actual de referencia: ${todayIso}.`,
+    expectedAmountEur > 0 ? `- Importe esperado exacto: ${Number(expectedAmountEur).toFixed(2)} €.` : "- Importe esperado: no especificado.",
+    expectedConcept ? `- Concepto obligatorio esperado: "${expectedConcept}" (acepta variaciones menores como sin guión o minúsculas, ej: "${expectedConcept.replace(/-/g, "")}").` : "- Concepto esperado: no especificado.",
+    cleanAllowedNums.length > 0 ? `- Números de teléfono destinatarios válidos para Bizum: ${cleanAllowedNums.join(", ")} (con o sin prefijo +34).` : "- Destinatario: no especificado."
+  ].join("\n");
+
+  const systemInstruction = [
+    "Eres un verificador antifraude de capturas de pago de Bizum en bancos españoles (Santander, BBVA, CaixaBank, Imagin, ING, Revolut, Sabadell, Unicaja, Openbank, Kutxabank, Bankinter, Abanca, etc.).",
+    "Analiza la imagen adjunta y comprueba si corresponde a un Bizum enviado/completado que cumple los requisitos indicados.",
+    "Responde ÚNICAMENTE con un JSON válido con esta estructura exacta:",
+    "{",
+    '  "isBizumScreenshot": true o false,',
+    '  "verdict": "VALIDO" | "SOSPECHOSO" | "RECHAZADO",',
+    '  "confidence": número de 0 a 100,',
+    '  "statusCompleted": true o false,',
+    '  "amountMatches": true o false,',
+    '  "detectedAmountEur": número o null,',
+    '  "conceptMatches": true o false,',
+    '  "detectedConcept": "texto del concepto detectado o cadena vacía",',
+    '  "recipientMatches": true o false,',
+    '  "detectedRecipient": "teléfono o nombre detectado o cadena vacía",',
+    '  "reason": "resumen muy breve en español (máx 120 caracteres)",',
+    '  "issues": ["lista breve en español de requisitos que faltan o fallan"]',
+    "}",
+    "Reglas importantes para evitar falsos rechazos:",
+    "- Si la imagen NO es una captura de Bizum/pago bancario (es una foto cualquiera, meme, chat, etc.), marca isBizumScreenshot=false y verdict=RECHAZADO.",
+    "- Si el importe esperado está indicado y el importe visible en la captura es claramente distinto (diferencia > 0.05 €), marca amountMatches=false y verdict=RECHAZADO.",
+    "- Si el concepto esperado está indicado y en la captura se ve claramente otro concepto distinto o falta el concepto obligatorio, marca conceptMatches=false y verdict=RECHAZADO.",
+    "- Sobre el destinatario: muchos bancos españoles muestran solo el nombre del contacto o enmascaran dígitos (ej: ***723). Si el número visible coincide (o los dígitos visibles coinciden, o solo sale nombre de contacto sin contradecir el número), pon recipientMatches=true. Solo marca recipientMatches=false y RECHAZADO si aparece claramente un número de teléfono DIFERENTE a los permitidos.",
+    "- Si el pago aparece como pendiente, cancelado, rechazado o aún sin enviar (pantalla previa de confirmación antes de pulsar enviar), marca statusCompleted=false y verdict=RECHAZADO.",
+    "- Si hay signos de edición/manipulación visual, captura borrosa o fecha de hace varios días, marca verdict=SOSPECHOSO y explica por qué en issues."
+  ].join("\n");
+
+  const contents = [
+    {
+      role: "user",
+      parts: [
+        {
+          inline_data: {
+            mime_type: safeMime,
+            data: imageBuffer.toString("base64")
+          }
+        },
+        {
+          text: `Verifica esta captura de Bizum frente a los requisitos:\n${reqLines}`
+        }
+      ]
+    }
+  ];
+
+  let rawReply = "";
+  try {
+    rawReply = await invokeGeminiWithFallback({
+      systemInstruction,
+      contents,
+      maxOutputTokens: 360,
+      responseMimeType: "application/json"
+    });
+  } catch (err) {
+    console.error("[AI] Error analizando captura de Bizum:", err.message || err);
+    if (isQuotaError(err)) {
+      markQuotaExhausted(err.message || `HTTP ${err.status}`);
+      return { ok: false, skipped: "quota_exhausted", quotaExhausted: true };
+    }
+    return { ok: false, skipped: "api_error" };
+  }
+
+  if (!rawReply) {
+    return { ok: false, skipped: "empty_reply" };
+  }
+
+  let parsed = null;
+  try {
+    const cleaned = rawReply.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+    parsed = JSON.parse(cleaned);
+  } catch (_) {
+    console.warn("[AI] Respuesta JSON inválida al analizar Bizum:", rawReply.slice(0, 160));
+    return { ok: false, skipped: "invalid_json" };
+  }
+
+  const verdictRaw = String(parsed.verdict || "SOSPECHOSO").toUpperCase().trim();
+  const verdict = ["VALIDO", "SOSPECHOSO", "RECHAZADO"].includes(verdictRaw) ? verdictRaw : "SOSPECHOSO";
+  const confidence = Number.isFinite(Number(parsed.confidence)) ? Math.max(0, Math.min(100, Number(parsed.confidence))) : 50;
+  const detectedAmountEur = Number.isFinite(Number(parsed.detectedAmountEur)) ? Number(parsed.detectedAmountEur) : null;
+
+  return {
+    ok: true,
+    isBizumScreenshot: parsed.isBizumScreenshot !== false,
+    verdict,
+    confidence,
+    statusCompleted: parsed.statusCompleted !== false,
+    amountMatches: parsed.amountMatches !== false,
+    detectedAmountEur,
+    conceptMatches: parsed.conceptMatches !== false,
+    detectedConcept: String(parsed.detectedConcept || "").trim().slice(0, 60),
+    recipientMatches: parsed.recipientMatches !== false,
+    detectedRecipient: String(parsed.detectedRecipient || "").trim().slice(0, 60),
+    reason: String(parsed.reason || "").trim().slice(0, 160),
+    issues: Array.isArray(parsed.issues) ? parsed.issues.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 4) : []
+  };
+}
+
 module.exports = {
   isGeminiConfigured,
   isAiAvailable,
@@ -569,5 +831,7 @@ module.exports = {
   clearConversationHistory,
   askBotSupportAI,
   askBotSupportAudioAI,
-  analyzeTicketPdfWithAI
+  analyzeTicketPdfWithAI,
+  analyzeBizumProofWithAI,
+  synthesizeHumanSpeechWav
 };

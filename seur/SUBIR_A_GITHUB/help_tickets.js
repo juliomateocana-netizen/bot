@@ -3,7 +3,8 @@ const {
   isAiAvailable,
   clearConversationHistory,
   askBotSupportAI,
-  askBotSupportAudioAI
+  askBotSupportAudioAI,
+  synthesizeHumanSpeechWav
 } = require("./ai_support");
 const { escapeHtmlSafe } = require("./security");
 
@@ -113,10 +114,11 @@ function renderCallClosedHtml(botName, message) {
 </html>`;
 }
 
-function renderVoiceCallHtml({ token, ticketId, botName }) {
+function renderVoiceCallHtml({ token, ticketId, botName, whatsappUrl }) {
   const safeBot = escapeHtmlSafe(botName || "Masa Universitaria Bot");
   const safeTicket = escapeHtmlSafe(ticketId);
   const safeToken = escapeHtmlSafe(token);
+  const safeWhatsappUrl = String(whatsappUrl || "whatsapp://").trim();
 
   return `<!doctype html>
 <html lang="es">
@@ -141,7 +143,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       flex-direction: column;
       align-items: center;
       justify-content: space-between;
-      padding: max(28px, env(safe-area-inset-top)) 24px max(34px, env(safe-area-inset-bottom));
+      padding: max(40px, env(safe-area-inset-top)) 24px max(42px, env(safe-area-inset-bottom));
       overflow: hidden;
     }
 
@@ -152,15 +154,15 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       flex-direction: column;
       align-items: center;
       text-align: center;
-      margin-top: 8px;
+      margin-top: 12px;
     }
     .call-meta {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      font-size: 0.85rem;
+      font-size: 0.9rem;
       font-weight: 500;
-      color: rgba(255, 255, 255, 0.68);
+      color: rgba(255, 255, 255, 0.7);
       letter-spacing: 0.01em;
       font-variant-numeric: tabular-nums;
     }
@@ -174,8 +176,8 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
     .live-dot.on { display: inline-block; }
 
     .caller-name {
-      margin: 6px 0 0;
-      font-size: 1.9rem;
+      margin: 8px 0 0;
+      font-size: 2rem;
       font-weight: 600;
       letter-spacing: -0.025em;
       line-height: 1.15;
@@ -194,12 +196,12 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      margin: 18px 0 10px;
+      margin: auto 0;
     }
     .avatar-ring {
       position: relative;
-      width: 112px;
-      height: 112px;
+      width: 132px;
+      height: 132px;
       border-radius: 50%;
       background: linear-gradient(160deg, rgba(255,255,255,0.18), rgba(255,255,255,0.06));
       border: 1px solid rgba(255,255,255,0.18);
@@ -225,17 +227,17 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
     }
     @keyframes iosPulseGreen {
       0% { box-shadow: 0 0 0 0 rgba(48, 209, 88, 0.45); transform: scale(1); }
-      70% { box-shadow: 0 0 0 26px rgba(48, 209, 88, 0); transform: scale(1.03); }
+      70% { box-shadow: 0 0 0 30px rgba(48, 209, 88, 0); transform: scale(1.03); }
       100% { box-shadow: 0 0 0 0 rgba(48, 209, 88, 0); transform: scale(1); }
     }
     @keyframes iosPulseBlue {
       0% { box-shadow: 0 0 0 0 rgba(10, 132, 255, 0.5); transform: scale(1); }
-      70% { box-shadow: 0 0 0 26px rgba(10, 132, 255, 0); transform: scale(1.03); }
+      70% { box-shadow: 0 0 0 30px rgba(10, 132, 255, 0); transform: scale(1.03); }
       100% { box-shadow: 0 0 0 0 rgba(10, 132, 255, 0); transform: scale(1); }
     }
     @keyframes iosPulseSoft {
       0% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.28); transform: scale(1); }
-      70% { box-shadow: 0 0 0 22px rgba(255, 255, 255, 0); transform: scale(1.02); }
+      70% { box-shadow: 0 0 0 24px rgba(255, 255, 255, 0); transform: scale(1.02); }
       100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0); transform: scale(1); }
     }
 
@@ -243,14 +245,14 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 5px;
-      height: 36px;
+      gap: 6px;
+      height: 44px;
     }
     .wave-bars span {
-      width: 4px;
-      height: 12px;
+      width: 4.5px;
+      height: 14px;
       border-radius: 4px;
-      background: rgba(255, 255, 255, 0.88);
+      background: rgba(255, 255, 255, 0.9);
       transition: height 0.2s ease;
     }
     .avatar-ring.listening .wave-bars span,
@@ -266,58 +268,16 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
     .avatar-ring.listening .wave-bars span:nth-child(5),
     .avatar-ring.speaking .wave-bars span:nth-child(5) { animation-delay: 0.48s; }
     @keyframes waveBounce {
-      0%, 100% { height: 10px; opacity: 0.6; }
-      50% { height: 34px; opacity: 1; }
+      0%, 100% { height: 12px; opacity: 0.6; }
+      50% { height: 42px; opacity: 1; }
     }
 
     .status-text {
-      margin-top: 12px;
-      font-size: 0.9rem;
-      color: rgba(255, 255, 255, 0.72);
-      min-height: 20px;
+      margin-top: 18px;
+      font-size: 0.96rem;
+      color: rgba(255, 255, 255, 0.74);
+      min-height: 22px;
       text-align: center;
-    }
-
-    .transcript {
-      width: 100%;
-      max-width: 390px;
-      flex: 1;
-      min-height: 76px;
-      max-height: 26dvh;
-      overflow-y: auto;
-      background: rgba(255, 255, 255, 0.06);
-      backdrop-filter: blur(22px);
-      -webkit-backdrop-filter: blur(22px);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      border-radius: 22px;
-      padding: 12px;
-      margin: 8px 0 14px;
-      display: none;
-      flex-direction: column;
-      gap: 8px;
-      scrollbar-width: none;
-    }
-    .transcript::-webkit-scrollbar { display: none; }
-    .transcript.visible { display: flex; }
-    .msg {
-      padding: 9px 13px;
-      border-radius: 18px;
-      font-size: 0.87rem;
-      line-height: 1.38;
-      max-width: 86%;
-      word-wrap: break-word;
-    }
-    .msg.bot {
-      background: rgba(255, 255, 255, 0.14);
-      color: #ffffff;
-      align-self: flex-start;
-      border-bottom-left-radius: 6px;
-    }
-    .msg.user {
-      background: #0a84ff;
-      color: #ffffff;
-      align-self: flex-end;
-      border-bottom-right-radius: 6px;
     }
 
     .bottom-dock {
@@ -326,10 +286,9 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 18px;
+      gap: 20px;
     }
 
-    /* Pre-call iPhone answer layout */
     .precall-actions {
       width: 100%;
       display: flex;
@@ -350,8 +309,8 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       letter-spacing: 0.01em;
     }
     .ios-circle {
-      width: 72px;
-      height: 72px;
+      width: 74px;
+      height: 74px;
       border-radius: 50%;
       border: none;
       display: flex;
@@ -370,28 +329,27 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       color: #0b0d12;
     }
     .ios-circle.accept {
-      width: 76px;
-      height: 76px;
+      width: 78px;
+      height: 78px;
       background: #30d158;
       color: #ffffff;
       box-shadow: 0 12px 28px rgba(48, 209, 88, 0.35);
     }
     .ios-circle.decline,
     .ios-circle.hangup {
-      width: 76px;
-      height: 76px;
+      width: 78px;
+      height: 78px;
       background: #ff3b30;
       color: #ffffff;
       box-shadow: 0 12px 28px rgba(255, 59, 48, 0.38);
     }
 
-    /* Active call iPhone 3-button row + red hangup below */
     .active-controls {
       display: none;
       width: 100%;
       flex-direction: column;
       align-items: center;
-      gap: 22px;
+      gap: 28px;
     }
     .active-controls.visible { display: flex; }
     .ios-grid {
@@ -425,41 +383,6 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       border-color: #30d158;
     }
 
-    .text-bar {
-      display: none;
-      width: 100%;
-      gap: 8px;
-      align-items: center;
-      background: rgba(255, 255, 255, 0.1);
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 999px;
-      padding: 5px 5px 5px 16px;
-    }
-    .text-bar.visible { display: flex; }
-    .text-bar input {
-      flex: 1;
-      border: none;
-      outline: none;
-      background: transparent;
-      color: #ffffff;
-      font-size: 0.92rem;
-    }
-    .text-bar input::placeholder { color: rgba(255, 255, 255, 0.48); }
-    .send-icon-btn {
-      width: 34px;
-      height: 34px;
-      border-radius: 50%;
-      border: none;
-      background: #0a84ff;
-      color: #ffffff;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-    }
-
     .ended-card {
       display: none;
       width: 100%;
@@ -473,7 +396,20 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
     }
     .ended-card.visible { display: block; }
     .ended-card strong { font-size: 1rem; font-weight: 600; display: block; }
-    .ended-card p { margin: 6px 0 0; font-size: 0.86rem; color: rgba(255, 255, 255, 0.65); line-height: 1.45; }
+    .ended-card p { margin: 6px 0 14px; font-size: 0.86rem; color: rgba(255, 255, 255, 0.65); line-height: 1.45; }
+    .wa-back-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 11px 20px;
+      border-radius: 999px;
+      background: #30d158;
+      color: #ffffff;
+      text-decoration: none;
+      font-size: 0.9rem;
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
@@ -484,18 +420,16 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
     </div>
     <h1 class="caller-name">${safeBot}</h1>
     <div class="ticket-sub">Ticket ${safeTicket}</div>
-
-    <div class="avatar-stage">
-      <div class="avatar-ring" id="orb">
-        <div class="wave-bars" aria-hidden="true">
-          <span></span><span></span><span></span><span></span><span></span>
-        </div>
-      </div>
-      <div class="status-text" id="status">Pulsa aceptar para iniciar la llamada</div>
-    </div>
   </div>
 
-  <div class="transcript" id="transcript"></div>
+  <div class="avatar-stage">
+    <div class="avatar-ring" id="orb">
+      <div class="wave-bars" aria-hidden="true">
+        <span></span><span></span><span></span><span></span><span></span>
+      </div>
+    </div>
+    <div class="status-text" id="status">Pulsa aceptar para iniciar la llamada</div>
+  </div>
 
   <div class="bottom-dock">
     <!-- Pre-call iPhone incoming/connect controls -->
@@ -528,18 +462,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       <span id="pttLabel">Pulsar para hablar</span>
     </button>
 
-    <!-- Optional text input toggled by Teclado button -->
-    <form class="text-bar" id="textForm">
-      <input id="textInput" type="text" placeholder="Escribe tu duda..." autocomplete="off" />
-      <button class="send-icon-btn" type="submit" aria-label="Enviar">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="12" y1="19" x2="12" y2="5"/>
-          <polyline points="5 12 12 5 19 12"/>
-        </svg>
-      </button>
-    </form>
-
-    <!-- Active iPhone call controls -->
+    <!-- Active iPhone call controls (voice only, zero text chat box) -->
     <div class="active-controls" id="callActions">
       <div class="ios-grid">
         <div class="ios-btn-col">
@@ -562,12 +485,13 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         </div>
 
         <div class="ios-btn-col">
-          <button class="ios-circle" id="chatToggleBtn" type="button" aria-label="Mostrar teclado">
+          <button class="ios-circle" id="repeatBtn" type="button" aria-label="Repetir respuesta">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+              <polyline points="1 4 1 10 7 10"/>
+              <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>
             </svg>
           </button>
-          <span class="ios-label">Teclado</span>
+          <span class="ios-label">Repetir</span>
         </div>
 
         <div class="ios-btn-col">
@@ -598,20 +522,23 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
 
     <div class="ended-card" id="endedBox">
       <strong>Llamada finalizada</strong>
-      <p>Tu ticket de ayuda (${safeTicket}) se ha cerrado automáticamente en WhatsApp.</p>
+      <p>Tu ticket de ayuda (${safeTicket}) se ha cerrado. Volviendo a WhatsApp...</p>
+      <a class="wa-back-btn" id="waBackLink" href="${escapeHtmlSafe(safeWhatsappUrl)}">Abrir WhatsApp</a>
     </div>
   </div>
+
+  <audio id="botAudio" playsinline preload="auto"></audio>
 
   <script>
     (function () {
       const TOKEN = ${JSON.stringify(safeToken)};
       const BOT_NAME = ${JSON.stringify(safeBot)};
+      const WHATSAPP_URL = ${JSON.stringify(safeWhatsappUrl)};
 
       const orbEl = document.getElementById("orb");
       const statusEl = document.getElementById("status");
       const timerEl = document.getElementById("timer");
       const liveDot = document.getElementById("liveDot");
-      const transcriptEl = document.getElementById("transcript");
       const precallActions = document.getElementById("precallActions");
       const startBtn = document.getElementById("startBtn");
       const declineBtn = document.getElementById("declineBtn");
@@ -620,16 +547,15 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       const micIconOn = document.getElementById("micIconOn");
       const micIconOff = document.getElementById("micIconOff");
       const micLabel = document.getElementById("micLabel");
-      const chatToggleBtn = document.getElementById("chatToggleBtn");
+      const repeatBtn = document.getElementById("repeatBtn");
       const speakerBtn = document.getElementById("speakerBtn");
       const spkIconOn = document.getElementById("spkIconOn");
       const spkIconOff = document.getElementById("spkIconOff");
       const hangupBtn = document.getElementById("hangupBtn");
       const pttBtn = document.getElementById("pttBtn");
       const pttLabel = document.getElementById("pttLabel");
-      const textForm = document.getElementById("textForm");
-      const textInput = document.getElementById("textInput");
       const endedBox = document.getElementById("endedBox");
+      const botAudio = document.getElementById("botAudio");
 
       const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition || null;
       let recognition = null;
@@ -641,23 +567,15 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       let callEnded = false;
       let micEnabled = true;
       let speakerEnabled = true;
-      let textBarOpen = false;
       let isBusy = false;
       let startedAt = 0;
       let timerInterval = null;
+      let currentAudioUrl = "";
+      let lastSpokenPayload = null;
 
       function setOrbState(state, text) {
         orbEl.className = "avatar-ring" + (state ? " " + state : "");
         statusEl.textContent = text || "";
-      }
-
-      function addBubble(who, text) {
-        transcriptEl.classList.add("visible");
-        const div = document.createElement("div");
-        div.className = "msg " + who;
-        div.textContent = text;
-        transcriptEl.appendChild(div);
-        transcriptEl.scrollTop = transcriptEl.scrollHeight;
       }
 
       function updateTimer() {
@@ -668,7 +586,6 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       }
 
       function syncMicUi() {
-        // On iPhone, "Silenciar" lights up white when muted
         micBtn.classList.toggle("toggled", !micEnabled);
         micIconOn.style.display = micEnabled ? "block" : "none";
         micIconOff.style.display = micEnabled ? "none" : "block";
@@ -681,17 +598,32 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         spkIconOff.style.display = speakerEnabled ? "none" : "block";
       }
 
-      function pickSpanishVoice() {
+      function stopAllAudio() {
+        try {
+          botAudio.pause();
+          botAudio.currentTime = 0;
+        } catch (_) {}
+        if ("speechSynthesis" in window) {
+          try { window.speechSynthesis.cancel(); } catch (_) {}
+        }
+      }
+
+      function pickBestSpanishVoice() {
         if (!("speechSynthesis" in window)) return null;
         const voices = window.speechSynthesis.getVoices() || [];
+        const esVoices = voices.filter((v) => /^es/i.test(v.lang));
+        // Prefer natural/neural/enhanced voices on iOS & Android
         return (
-          voices.find((v) => /^es-ES/i.test(v.lang)) ||
-          voices.find((v) => /^es/i.test(v.lang)) ||
+          esVoices.find((v) => /premium|enhanced|siri|natural|neural|google/i.test(v.name) && /es-ES/i.test(v.lang)) ||
+          esVoices.find((v) => /premium|enhanced|siri|natural|neural|google/i.test(v.name)) ||
+          esVoices.find((v) => /m[oó]nica|marisol|luciana|paulina|helena|laura/i.test(v.name)) ||
+          esVoices.find((v) => /^es-ES/i.test(v.lang)) ||
+          esVoices[0] ||
           null
         );
       }
 
-      function speakText(text, onDone) {
+      function speakFallbackText(text, onDone) {
         if (!speakerEnabled || !("speechSynthesis" in window) || !text) {
           if (onDone) onDone();
           return;
@@ -700,8 +632,9 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
           window.speechSynthesis.cancel();
           const utter = new SpeechSynthesisUtterance(text);
           utter.lang = "es-ES";
-          utter.rate = 1.03;
-          const voice = pickSpanishVoice();
+          utter.rate = 0.98;
+          utter.pitch = 1.0;
+          const voice = pickBestSpanishVoice();
           if (voice) utter.voice = voice;
           setOrbState("speaking", "Hablando");
           utter.onend = () => { if (onDone) onDone(); };
@@ -710,6 +643,57 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         } catch (_) {
           if (onDone) onDone();
         }
+      }
+
+      function base64ToBlobUrl(b64, mime) {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return URL.createObjectURL(new Blob([bytes], { type: mime || "audio/wav" }));
+      }
+
+      function playResponseVoice({ audioBase64, audioMime, spokenText }, onDone) {
+        lastSpokenPayload = { audioBase64, audioMime, spokenText };
+        if (!speakerEnabled) {
+          if (onDone) onDone();
+          return;
+        }
+        if (audioBase64) {
+          try {
+            stopAllAudio();
+            if (currentAudioUrl) {
+              URL.revokeObjectURL(currentAudioUrl);
+              currentAudioUrl = "";
+            }
+            currentAudioUrl = base64ToBlobUrl(audioBase64, audioMime || "audio/wav");
+            botAudio.src = currentAudioUrl;
+            setOrbState("speaking", "Hablando");
+            let doneCalled = false;
+            const finish = () => {
+              if (doneCalled) return;
+              doneCalled = true;
+              botAudio.onended = null;
+              botAudio.onerror = null;
+              if (onDone) onDone();
+            };
+            botAudio.onended = finish;
+            botAudio.onerror = () => {
+              if (doneCalled) return;
+              doneCalled = true;
+              speakFallbackText(spokenText, onDone);
+            };
+            const playPromise = botAudio.play();
+            if (playPromise && typeof playPromise.catch === "function") {
+              playPromise.catch(() => {
+                if (doneCalled) return;
+                doneCalled = true;
+                speakFallbackText(spokenText, onDone);
+              });
+            }
+            return;
+          } catch (_) {}
+        }
+        speakFallbackText(spokenText, onDone);
       }
 
       function startListening() {
@@ -742,10 +726,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
               if (e && (e.error === "not-allowed" || e.error === "service-not-allowed")) {
                 micEnabled = false;
                 syncMicUi();
-                setOrbState("", "Sin permiso de micrófono. Usa el teclado.");
-                textBarOpen = true;
-                textForm.classList.add("visible");
-                chatToggleBtn.classList.add("toggled");
+                setOrbState("", "Permiso de micrófono denegado");
                 return;
               }
               if (callActive && !isBusy && micEnabled) {
@@ -774,7 +755,6 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         if (!clean) return;
         isBusy = true;
         stopListening();
-        addBubble("user", clean);
         setOrbState("thinking", "Pensando");
 
         try {
@@ -785,12 +765,15 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
           });
           const data = await resp.json().catch(() => null);
           if (resp.status === 410 || (data && data.closed)) {
-            finishCallUi("El ticket de ayuda ya está cerrado");
+            finishCallUi("El ticket de ayuda ya está cerrado", true);
             return;
           }
-          const reply = (data && (data.spokenText || data.reply)) || "Lo siento, no pude responder en este momento. Intenta preguntarme de nuevo.";
-          addBubble("bot", reply);
-          speakText(reply, () => {
+          const spokenText = (data && (data.spokenText || data.reply)) || "Lo siento, no pude responder ahora mismo. Intenta preguntarme de nuevo.";
+          playResponseVoice({
+            audioBase64: data && data.audioBase64,
+            audioMime: data && data.audioMime,
+            spokenText
+          }, () => {
             isBusy = false;
             if (callActive && !callEnded) {
               if (micEnabled) startListening();
@@ -823,7 +806,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
             pttLabel.textContent = "Detener y enviar";
             setOrbState("listening", "Grabando");
           } catch (_) {
-            setOrbState("", "No se pudo acceder al micrófono. Usa el teclado.");
+            setOrbState("", "No se pudo acceder al micrófono");
           }
         } else {
           isRecordingAudio = false;
@@ -838,7 +821,6 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
       async function sendAudioBlob(blob) {
         isBusy = true;
         setOrbState("thinking", "Procesando audio");
-        addBubble("user", "Mensaje de voz enviado");
         try {
           const reader = new FileReader();
           const b64 = await new Promise((resolve, reject) => {
@@ -856,12 +838,15 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
           });
           const data = await resp.json().catch(() => null);
           if (resp.status === 410 || (data && data.closed)) {
-            finishCallUi("El ticket de ayuda ya está cerrado");
+            finishCallUi("El ticket de ayuda ya está cerrado", true);
             return;
           }
-          const reply = (data && (data.spokenText || data.reply)) || "No pude entender el audio. Intenta hablar de nuevo.";
-          addBubble("bot", reply);
-          speakText(reply, () => {
+          const spokenText = (data && (data.spokenText || data.reply)) || "No pude entender el audio. Intenta hablar de nuevo.";
+          playResponseVoice({
+            audioBase64: data && data.audioBase64,
+            audioMime: data && data.audioMime,
+            spokenText
+          }, () => {
             isBusy = false;
             setOrbState("", "Pulsa el botón para hacer otra pregunta");
           });
@@ -888,25 +873,28 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         }
       }
 
-      function finishCallUi(msg) {
+      function finishCallUi(msg, redirectToWhatsapp) {
         stopListening();
-        if ("speechSynthesis" in window) {
-          try { window.speechSynthesis.cancel(); } catch (_) {}
-        }
+        stopAllAudio();
         if (timerInterval) clearInterval(timerInterval);
         liveDot.classList.remove("on");
         precallActions.style.display = "none";
         callActions.classList.remove("visible");
         pttBtn.classList.remove("visible");
-        textForm.classList.remove("visible");
         endedBox.classList.add("visible");
         timerEl.textContent = "Llamada finalizada";
-        setOrbState("", msg || "Ticket cerrado automáticamente");
+        setOrbState("", msg || "Volviendo a WhatsApp");
+        if (redirectToWhatsapp && WHATSAPP_URL) {
+          setTimeout(() => {
+            window.location.href = WHATSAPP_URL;
+          }, 350);
+        }
       }
 
-      startBtn.addEventListener("click", () => {
+      startBtn.addEventListener("click", async () => {
         callActive = true;
         startedAt = Date.now();
+        isBusy = true;
         precallActions.style.display = "none";
         callActions.classList.add("visible");
         liveDot.classList.add("on");
@@ -917,17 +905,43 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         syncSpeakerUi();
         updateTimer();
         timerInterval = setInterval(updateTimer, 1000);
+        setOrbState("thinking", "Conectando");
 
-        const greeting = "Hola, soy el asistente de " + BOT_NAME + ". ¿Qué duda tienes sobre el bot?";
-        addBubble("bot", greeting);
-        speakText(greeting, () => {
+        // Unlock HTML5 audio element inside user gesture for iOS Safari
+        try {
+          botAudio.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+          await botAudio.play().catch(() => {});
+          botAudio.pause();
+        } catch (_) {}
+
+        const fallbackGreeting = "Hola, soy el asistente de " + BOT_NAME + ". ¿Qué duda tienes sobre el bot?";
+        let greetingPayload = { spokenText: fallbackGreeting };
+        try {
+          const resp = await fetch("/api/call/" + encodeURIComponent(TOKEN) + "/greeting", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}"
+          });
+          const data = await resp.json().catch(() => null);
+          if (data && data.ok) {
+            greetingPayload = {
+              audioBase64: data.audioBase64,
+              audioMime: data.audioMime,
+              spokenText: data.spokenText || fallbackGreeting
+            };
+          }
+        } catch (_) {}
+
+        if (!callActive || callEnded) return;
+        playResponseVoice(greetingPayload, () => {
+          isBusy = false;
           if (callActive && !callEnded && micEnabled) startListening();
         });
       });
 
       declineBtn.addEventListener("click", () => {
-        notifyHangup(false);
-        finishCallUi("Llamada cancelada");
+        notifyHangup(true);
+        finishCallUi("Llamada cancelada", true);
       });
 
       micBtn.addEventListener("click", () => {
@@ -941,34 +955,29 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
         }
       });
 
-      chatToggleBtn.addEventListener("click", () => {
-        textBarOpen = !textBarOpen;
-        chatToggleBtn.classList.toggle("toggled", textBarOpen);
-        textForm.classList.toggle("visible", textBarOpen);
-        if (textBarOpen) textInput.focus();
+      repeatBtn.addEventListener("click", () => {
+        if (!callActive || callEnded || isBusy || !lastSpokenPayload) return;
+        isBusy = true;
+        stopListening();
+        playResponseVoice(lastSpokenPayload, () => {
+          isBusy = false;
+          if (callActive && !callEnded && micEnabled) startListening();
+        });
       });
 
       speakerBtn.addEventListener("click", () => {
         speakerEnabled = !speakerEnabled;
         syncSpeakerUi();
-        if (!speakerEnabled && "speechSynthesis" in window) {
-          try { window.speechSynthesis.cancel(); } catch (_) {}
+        if (!speakerEnabled) {
+          stopAllAudio();
         }
       });
 
       pttBtn.addEventListener("click", togglePttRecording);
 
       hangupBtn.addEventListener("click", () => {
-        notifyHangup(false);
-        finishCallUi("Has colgado la llamada");
-      });
-
-      textForm.addEventListener("submit", (e) => {
-        e.preventDefault();
-        const val = textInput.value.trim();
-        if (!val) return;
-        textInput.value = "";
-        sendUserText(val);
+        notifyHangup(true);
+        finishCallUi("Volviendo a WhatsApp", true);
       });
 
       window.addEventListener("pagehide", () => {
@@ -984,7 +993,7 @@ function renderVoiceCallHtml({ token, ticketId, botName }) {
 </html>`;
 }
 
-function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBaseUrl }) {
+function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBaseUrl, getBotPhone }) {
   const activeTickets = new Map(); // ticketKey -> ticket
   const callTokens = new Map(); // token -> ticketKey
   let ticketCounter = 0;
@@ -1263,8 +1272,10 @@ function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBase
       }
 
       scheduleTimeout(ticket);
+      const botPhoneDigits = normalizeDigits(typeof getBotPhone === "function" ? getBotPhone() : "");
+      const whatsappUrl = botPhoneDigits ? `https://wa.me/${botPhoneDigits}` : "whatsapp://";
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderVoiceCallHtml({ token, ticketId: ticket.id, botName }));
+      res.end(renderVoiceCallHtml({ token, ticketId: ticket.id, botName, whatsappUrl }));
       return true;
     }
 
@@ -1285,6 +1296,19 @@ function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBase
       if (action === "end") {
         await closeHelpTicket(ticket, "hangup");
         sendJson(res, 200, { ok: true, closed: true });
+        return true;
+      }
+
+      if (action === "greeting") {
+        scheduleTimeout(ticket);
+        const greetingText = `Hola, soy el asistente de ${botName}. ¿En qué te puedo ayudar con el bot?`;
+        const tts = await synthesizeHumanSpeechWav(greetingText, { cacheKey: `greet:${botName}` });
+        sendJson(res, 200, {
+          ok: true,
+          spokenText: greetingText,
+          audioBase64: tts.ok ? tts.audioBase64 : "",
+          audioMime: tts.ok ? tts.audioMime : ""
+        });
         return true;
       }
 
@@ -1317,7 +1341,14 @@ function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBase
           sendJson(res, 502, { ok: false, error: "No pude generar respuesta ahora mismo." });
           return true;
         }
-        sendJson(res, 200, { ok: true, reply: aiRes.reply, spokenText: aiRes.spokenText });
+        const tts = await synthesizeHumanSpeechWav(aiRes.spokenText || aiRes.reply);
+        sendJson(res, 200, {
+          ok: true,
+          reply: aiRes.reply,
+          spokenText: aiRes.spokenText,
+          audioBase64: tts.ok ? tts.audioBase64 : "",
+          audioMime: tts.ok ? tts.audioMime : ""
+        });
         return true;
       }
 
@@ -1345,7 +1376,14 @@ function createHelpTicketManager({ sendPrivateMessage, getBotName, getPublicBase
           sendJson(res, 502, { ok: false, error: "No pude procesar el audio." });
           return true;
         }
-        sendJson(res, 200, { ok: true, reply: aiRes.reply, spokenText: aiRes.spokenText });
+        const tts = await synthesizeHumanSpeechWav(aiRes.spokenText || aiRes.reply);
+        sendJson(res, 200, {
+          ok: true,
+          reply: aiRes.reply,
+          spokenText: aiRes.spokenText,
+          audioBase64: tts.ok ? tts.audioBase64 : "",
+          audioMime: tts.ok ? tts.audioMime : ""
+        });
         return true;
       }
 
